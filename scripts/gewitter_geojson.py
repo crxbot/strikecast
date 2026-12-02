@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""
+gewitter_geojson.py  –  Gewitterwahrscheinlichkeit als GeoJSON (Stufen 0, 5, 10, ... 100 %)
+
+Liest data/output/predictors_*.nc (von predict_strikecast_icon.py), wertet die LUT aus
+und schreibt pro Tag/Fenster eine Datei in den Ordner gewitter/ (Standard).
+
+Pro Fenster und 5-%-Klasse entsteht ein Feature (Polygon/MultiPolygon, Löcher korrekt)
+mit den Properties: prob_min, prob_max, label, color, fill.
+Jeder Tag/jedes Fenster wird eine eigene Datei: <out>/tag1/latest.geojson, <out>/tag2/latest.geojson, ...
+Die Gültigkeit (valid_from/valid_to, UTC), run, window_hours und max_prob stehen einmal im Kopf der Datei,
+nie in den einzelnen Polygonen.
+
+Die Polygone werden auf den Umriss aus --clip (Standard json/deutschland.json) geschnitten;
+max_prob im Kopf bezieht sich nur auf Gitterpunkte innerhalb des Umrisses. --no-clip schaltet das ab.
+"""
+import argparse
+import glob
+import json
+import os
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+from contourpy import FillType, contour_generator
+from scipy.ndimage import gaussian_filter
+from shapely import contains_xy, make_valid
+from shapely.geometry import MultiPolygon, Polygon, mapping, shape
+from shapely.geometry.polygon import orient
+from shapely.ops import unary_union
+
+VAR_TYPE = "gewitter"
+LUT_PATH = "data/lut/lightning_lut.nc"
+
+LEVELS = np.arange(0, 105, 5)          # Grenzen 0,5,...,100 -> 20 Klassen
+_COLORS = ["#ffffff", "#d9f0d3", "#a6dba0", "#5aae61", "#1b7837", "#f7f700",
+           "#fdc22b", "#fd8d3c", "#f03b20", "#bd0026", "#800026", "#7a0177", "#49006a"]
+
+
+def class_colors(n):
+    """n Farben (Hex) per linearer Interpolation der Farbliste (entspricht der alten Colormap)."""
+    rgb = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in _COLORS], dtype=float)
+    pos = np.linspace(0, 1, len(rgb))
+    xs = (np.arange(n) + 0.5) / n
+    out = np.stack([np.interp(xs, pos, rgb[:, k]) for k in range(3)], axis=1).round().astype(int)
+    return ["#%02x%02x%02x" % tuple(c) for c in out]
+
+
+COLORS = class_colors(len(LEVELS) - 1)
+
+
+# -------------------------------------------------------
+# Wahrscheinlichkeit aus LUT
+# -------------------------------------------------------
+def compute_probability(ds2d, lut, interval_hours=1):
+    def clipped(name, lut_name=None):
+        l = lut[lut_name or name]
+        return np.clip(ds2d[name].values, float(l.min()), float(l.max()))
+
+    mu_mixr, lsm, mcpr = clipped("MU_MIXR"), clipped("lsm"), clipped("mcpr")
+    rhmean, mu_li = clipped("RHmean", "meanRH_500-850"), clipped("MU_LI")
+
+    prob = lut["prob_lightning_lt1h"].interp(
+        MU_MIXR=("points", mu_mixr.flatten()),
+        lsm=("points", lsm.flatten()),
+        mcpr=("points", mcpr.flatten()),
+        **{"meanRH_500-850": ("points", rhmean.flatten())},
+        MU_LI=("points", mu_li.flatten()),
+        method="linear",
+    )
+    prob = np.clip(np.nan_to_num(prob.values.reshape(mu_li.shape), nan=0.0), 0.0, 1.0)
+
+    n_high = int((prob > 0.5).sum())
+    if n_high:
+        print(f"  ⚠️  {n_high} Gitterpunkte mit prob_1h > 50 % (max {prob.max():.3f})")
+
+    ih = max(1, int(interval_hours))
+    return np.clip((1.0 - np.power(1.0 - prob, ih)) * 100.0, 0.0, 100.0)
+
+
+def smooth(prob, lat, lon, smooth_km):
+    """Gauß-Glättung in km (Längengrad mit cos(lat) korrigiert)."""
+    if smooth_km <= 0:
+        return prob
+    dlat = abs(float(lat[1] - lat[0]))
+    dlon = abs(float(lon[1] - lon[0]))
+    coslat = np.cos(np.radians(float(np.mean(lat))))
+    sig = (smooth_km / (111.0 * dlat), smooth_km / (111.0 * coslat * dlon))
+    return np.clip(gaussian_filter(prob, sigma=sig, mode="nearest"), 0.0, 100.0)
+
+
+# -------------------------------------------------------
+# Clipping
+# -------------------------------------------------------
+def load_clip(path):
+    """GeoJSON (Feature/FeatureCollection/Geometry) -> eine vereinigte Shapely-Geometrie."""
+    with open(path, encoding="utf-8") as fh:
+        gj = json.load(fh)
+    feats = gj["features"] if gj.get("type") == "FeatureCollection" else [gj]
+    geoms = [shape(f["geometry"] if "geometry" in f else f) for f in feats]
+    g = unary_union(geoms)
+    return g if g.is_valid else make_valid(g)
+
+
+def _polygons(g):
+    """Alle Polygon-Anteile einer beliebigen Geometrie (Linien/Punkte aus Schnitten fallen weg)."""
+    if g.is_empty:
+        return []
+    if isinstance(g, Polygon):
+        return [g] if g.area > 0 else []
+    if hasattr(g, "geoms"):
+        return [p for sub in g.geoms for p in _polygons(sub)]
+    return []
+
+
+def _round(c, nd):
+    if isinstance(c, (int, float)):
+        return round(float(c), nd)
+    return [_round(x, nd) for x in c]
+
+
+def clip_features(features, clip, decimals=3):
+    """Jedes Feature mit der Clip-Geometrie schneiden; leere Features entfallen.
+    Orientierung bleibt RFC 7946: außen CCW, Löcher CW."""
+    out = []
+    for ft in features:
+        g = shape(ft["geometry"])
+        if not g.is_valid:
+            g = make_valid(g)
+        polys = [orient(p, 1.0) for p in _polygons(g.intersection(clip))]
+        if not polys:
+            continue
+        geom = mapping(polys[0] if len(polys) == 1 else MultiPolygon(polys))
+        out.append({**ft, "geometry": {"type": geom["type"],
+                                       "coordinates": _round(geom["coordinates"], decimals)}})
+    return out
+
+
+# -------------------------------------------------------
+# GeoJSON
+# -------------------------------------------------------
+def _ring(pts, ccw, nd):
+    """Ring schließen, runden und Orientierung erzwingen (außen CCW, Löcher CW)."""
+    pts = np.asarray(pts, dtype=float)
+    if not np.allclose(pts[0], pts[-1]):
+        pts = np.vstack([pts, pts[:1]])
+    x, y = pts[:, 0], pts[:, 1]
+    area = 0.5 * np.sum(x[:-1] * y[1:] - x[1:] * y[:-1])
+    if (area > 0) != ccw:
+        pts = pts[::-1]
+    return np.round(pts, nd).tolist()
+
+
+def prob_to_features(prob, lat, lon, min_level=5, decimals=3):
+    """Füllkonturen je 5-%-Klasse -> Liste von GeoJSON-Features (ohne Zeitinfo)."""
+    gen = contour_generator(np.asarray(lon, float), np.asarray(lat, float),
+                            np.asarray(prob, float), name="serial",
+                            fill_type=FillType.OuterOffset)
+    features = []
+    for i in range(len(LEVELS) - 1):
+        lo, hi = float(LEVELS[i]), float(LEVELS[i + 1])
+        if lo < min_level:
+            continue
+        hi_eff = hi + 1e-6 if i == len(LEVELS) - 2 else hi   # 100 % mit einschließen
+        points_list, offsets_list = gen.filled(lo, hi_eff)
+
+        polys = []
+        for pts, offs in zip(points_list, offsets_list):
+            rings = []
+            for k in range(len(offs) - 1):
+                seg = pts[offs[k]:offs[k + 1]]
+                if len(seg) < 4:
+                    continue
+                rings.append(_ring(seg, ccw=(k == 0), nd=decimals))
+            if rings:
+                polys.append(rings)
+        if not polys:
+            continue
+
+        geom = ({"type": "Polygon", "coordinates": polys[0]} if len(polys) == 1
+                else {"type": "MultiPolygon", "coordinates": polys})
+        features.append({
+            "type": "Feature",
+            "properties": {
+                "prob_min": lo, "prob_max": hi,
+                "label": f"{lo:.0f}–{hi:.0f} %",
+                "color": COLORS[i], "fill": COLORS[i],
+            },
+            "geometry": geom,
+        })
+    return features
+
+
+def make_window(t0_utc, t1_utc, hours, prob):
+    return {
+        "valid_from": f"{t0_utc:%Y-%m-%dT%H:%M:%S}Z",
+        "valid_to": f"{t1_utc:%Y-%m-%dT%H:%M:%S}Z",
+        "window_hours": int(hours),
+        "max_prob": round(float(np.nanmax(prob)), 1),
+    }
+
+
+def _j(x):
+    return json.dumps(x, separators=(",", ":"), ensure_ascii=False)
+
+
+def write_geojson(path, window, features, run_str, title="Gewitterwahrscheinlichkeit", compact=False):
+    """Eine normale GeoJSON-FeatureCollection. Gültigkeit steht einmal im Kopf, nie in den Polygonen.
+    Standard (compact=True): alles in einer Zeile. Sonst: Kopf je Zeile, ein Feature pro Zeile."""
+    head = {"name": title, "run": run_str, "unit": "%", **window}
+    if compact:
+        text = _j({"type": "FeatureCollection", **head, "features": features})
+    else:
+        out = ["{", '  "type": "FeatureCollection",']
+        out += [f'  "{k}": {_j(v)},' for k, v in head.items()]
+        out.append('  "features": [')
+        for i, ft in enumerate(features):
+            out.append("    " + _j(ft) + ("," if i < len(features) - 1 else ""))
+        out += ["  ]", "}"]
+        text = "\n".join(out)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+
+
+def write_days(outdir, windows, run_str, compact=False, filename="latest.geojson"):
+    """Tag n -> <outdir>/tag<n>/latest.geojson; alte, nicht mehr belegte tagN-Ordner werden geleert."""
+    paths = []
+    for n, (w, feats) in enumerate(windows, start=1):
+        d = os.path.join(outdir, f"tag{n}")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, filename)
+        write_geojson(path, w, feats, run_str, compact=compact)
+        paths.append(path)
+    n = len(windows) + 1
+    while os.path.exists(os.path.join(outdir, f"tag{n}", filename)):   # Reste älterer Läufe entfernen
+        os.remove(os.path.join(outdir, f"tag{n}", filename))
+        n += 1
+    return paths
+
+
+# -------------------------------------------------------
+# 24-h-Aggregation
+# -------------------------------------------------------
+def combine(probs, method):
+    """probs: Liste 2D-Arrays in % für aufeinanderfolgende Fenster -> 24-h-Wahrscheinlichkeit."""
+    stack = np.stack(probs, axis=0) / 100.0
+    if method == "max":
+        out = stack.max(axis=0)
+    else:  # union: mindestens ein Gewitter in einem der Fenster (Unabhängigkeit angenommen)
+        out = 1.0 - np.prod(1.0 - stack, axis=0)
+    return np.clip(out * 100.0, 0.0, 100.0)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pred", default="data/output")
+    ap.add_argument("--out", default="gewitter", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, ...)")
+    ap.add_argument("--lut", default=LUT_PATH)
+    ap.add_argument("--smooth-km", type=float, default=40.0, help="0 = keine Glättung")
+    ap.add_argument("--mode", choices=["24h", "1h", "both"], default="24h")
+    ap.add_argument("--start", type=int, default=None, metavar="UTC_HOUR",
+                    help="optional: 24-h-Fenster zu dieser UTC-Stunde beginnen (Standard: Laufzeit)")
+    ap.add_argument("--combine", choices=["union", "max"], default="union",
+                    help="union: 1-Π(1-p) über die 1-h-Fenster (Standard); max: Maximum der Fenster")
+    ap.add_argument("--partial", action="store_true", help="auch unvollständige 24-h-Fenster ausgeben")
+    ap.add_argument("--min-level", type=float, default=5.0,
+                    help="Klassen unterhalb dieser Untergrenze [%%] werden weggelassen (Standard 5 -> 0–5 %% entfällt)")
+    ap.add_argument("--decimals", type=int, default=3, help="Nachkommastellen der Koordinaten (3 ≈ 100 m)")
+    ap.add_argument("--clip", default="json/deutschland.json", help="GeoJSON, auf das geschnitten wird")
+    ap.add_argument("--no-clip", action="store_true", help="nicht auf --clip zuschneiden")
+    ap.add_argument("--pretty", action="store_true", help="lesbar: Kopf und Features zeilenweise (Standard: alles in einer Zeile)")
+    a = ap.parse_args()
+
+    os.makedirs(a.out, exist_ok=True)
+
+    lut = xr.open_dataset(a.lut)
+    files = sorted(glob.glob(os.path.join(a.pred, "predictors_*.nc")))
+    if not files:
+        raise SystemExit(f"Keine predictors_*.nc in {a.pred}")
+
+    clip = None if a.no_clip else load_clip(a.clip)
+
+    items, lat, lon, run_str, run_dt = [], None, None, "?", None
+    for f in files:
+        ds = xr.open_dataset(f)
+        interval = int(ds.attrs.get("interval_hours", 1))
+        run_str = f"{ds.attrs.get('date', '?')} {ds.attrs.get('run', '??Z')}"
+        run_dt = pd.Timestamp(f"{ds.attrs['date']} {str(ds.attrs['run'])[:2]}:00")
+        lat, lon = ds["latitude"].values, ds["longitude"].values
+        t = pd.to_datetime(ds["time"].values)
+        t0, t1 = t[0], t[-1]
+        prob = compute_probability(ds.isel(time=0, drop=True), lut, interval_hours=interval)
+        print(f"{os.path.basename(f)}: {t0} → {t1}  max={prob.max():.1f}%")
+        items.append((t0, t1, interval, prob))
+        ds.close()
+    items.sort(key=lambda x: x[0])
+
+    inside = None
+    if clip is not None:
+        inside = contains_xy(clip, *np.meshgrid(lon, lat))   # Gitterpunkte innerhalb des Umrisses
+
+    windows = []
+
+    def add_window(p, t_start, t_end, hours):
+        f = prob_to_features(p, lat, lon, a.min_level, a.decimals)
+        p_win = p
+        if clip is not None:
+            f = clip_features(f, clip, a.decimals)
+            if inside.any():
+                p_win = np.where(inside, p, np.nan)          # max_prob nur innerhalb des Clips
+        w = make_window(t_start, t_end, hours, p_win)
+        windows.append((w, f))
+        print(f"  + {w['valid_from']} – {w['valid_to']}  ({hours} h, max {w['max_prob']} %, {len(f)} Klassen)")
+
+    # --- 1-h-Fenster ---
+    if a.mode in ("1h", "both"):
+        for t0, t1, interval, prob in items:
+            add_window(smooth(prob, lat, lon, a.smooth_km), t0, t1, interval)
+
+    # --- 24-h-Fenster ---
+    if a.mode in ("24h", "both"):
+        ref = run_dt if a.start is None else run_dt.normalize() + pd.Timedelta(hours=a.start)
+        groups = {}
+        for it in items:
+            key = ref + ((it[0] - ref) // pd.Timedelta(hours=24)) * pd.Timedelta(hours=24)
+            groups.setdefault(key, []).append(it)
+        for key, g in sorted(groups.items()):
+            hours = sum(x[2] for x in g)
+            if hours < 24 and not a.partial:
+                print(f"  (Fenster ab {key:%d.%m. %H} UTC: nur {hours} h vorhanden, übersprungen; --partial zum Erzwingen)")
+                continue
+            p = smooth(combine([x[3] for x in g], a.combine), lat, lon, a.smooth_km)
+            add_window(p, g[0][0], g[-1][1], hours)
+
+    if not windows:
+        raise SystemExit("Kein Fenster erzeugt (evtl. --partial verwenden)")
+    for pth in write_days(a.out, windows, run_str, compact=not a.pretty):
+        print(f"  → {pth}")
+
+    print("✅ Fertig!")
+
+
+if __name__ == "__main__":
+    main()
