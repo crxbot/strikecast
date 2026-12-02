@@ -30,8 +30,8 @@ jobs:
         run: |
           HOUR=$(date -u +%H)
           case $HOUR in
-            05|06|07) RUN=00 ;;
-            17|18|19|20|21|22) RUN=12 ;;
+            03|04|05|13) RUN=00 ;;
+            15|16|17) RUN=12 ;;
             *) echo "::error::Kein passender Run zu dieser Uhrzeit (UTC $HOUR)"; exit 1 ;;
           esac
           DATE=$(date -u +%Y%m%d)
@@ -68,6 +68,14 @@ jobs:
           echo "🔹 Lade Lauf ${DATE}${RUN}"
           python tools/download.py "${DATE}${RUN}"
 
+      - name: Download LUT
+        run: |
+          mkdir -p data/lut
+          curl -fL --retry 3 --retry-delay 5 \
+            -o data/lut/lightning_lut.nc \
+            "https://github.com/crxbot/strikecast/releases/download/1.0/lightning_lut.nc"
+          ls -lh data/lut/lightning_lut.nc
+
       - name: Check downloads
         run: |
           n=$(find data -type f -name "*.grib2" 2>/dev/null | wc -l)
@@ -100,11 +108,11 @@ jobs:
     timeout-minutes: 15
     env:
       RUN: ${{ needs.prepare.outputs.run }}
-      BUCKET: ${{ secrets.STRIKECAST_BUCKET }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.GLOBAL_ACCESS_KEY }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.GLOBAL_SECRET_ACCESS_KEY }}
+      BUCKET: ${{ secrets.OUTLOOK_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.OUTLOOK_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.OUTLOOK_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
-      R2_ENDPOINT: https://${{ secrets.GLOBAL_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      R2_ENDPOINT: https://${{ secrets.OUTLOOK_ACCOUNT_ID }}.r2.cloudflarestorage.com
     steps:
       - name: Download artifact
         uses: actions/download-artifact@v8
