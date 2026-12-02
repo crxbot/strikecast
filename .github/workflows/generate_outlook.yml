@@ -30,7 +30,7 @@ jobs:
         run: |
           HOUR=$(date -u +%H)
           case $HOUR in
-            03|04|05|13) RUN=00 ;;
+            03|04|05|13|14) RUN=00 ;;
             15|16|17) RUN=12 ;;
             *) echo "::error::Kein passender Run zu dieser Uhrzeit (UTC $HOUR)"; exit 1 ;;
           esac
