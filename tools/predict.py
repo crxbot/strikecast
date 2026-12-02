@@ -29,7 +29,7 @@ import xarray as xr
 from scipy.interpolate import RegularGridInterpolator
 from scipy.spatial import cKDTree
 
-import strikecast_download as sc
+import download as sc
 
 def read_opt(run, key, h):
     try:
