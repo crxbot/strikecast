@@ -112,12 +112,12 @@ jobs:
           name: strikecast-gewitter
           path: gewitter
 
-      # Erst die Daten, zuletzt die metadata.json, damit Clients nie auf noch fehlende Dateien verweisen
+    # Erst die Daten, zuletzt die metadata.json, damit Clients nie auf noch fehlende Dateien verweisen
       - name: Upload to R2
         run: |
-          aws s3 sync ./gewitter/ "s3://$BUCKET/gewitter/" \
+          aws s3 sync ./gewitter/ "s3://$BUCKET/strikecast/gewitter/" \
             --endpoint-url "$R2_ENDPOINT" \
             --exclude "metadata.json" --delete
 
-          aws s3 cp ./gewitter/metadata.json "s3://$BUCKET/gewitter/metadata.json" \
+          aws s3 cp ./gewitter/metadata.json "s3://$BUCKET/strikecast/gewitter/metadata.json" \
             --endpoint-url "$R2_ENDPOINT"
