@@ -41,7 +41,7 @@ jobs:
             RUN=$RUN_INPUT
           else
             case $HOUR in
-              03|04|05) RUN=00 ;;
+              03|04|05|13|14) RUN=00 ;;
               09|10|11)       RUN=06 ;;
               15|16|17)       RUN=12 ;;
               21|22|23)       RUN=18 ;;
@@ -159,7 +159,7 @@ jobs:
           path: gefrregen
 
       # 00Z ersetzt alle Tage. 06Z/12Z/18Z aktualisieren nur tag1 (bzw. tag1+tag2); die übrigen Tage
-      # kommen aus dem bisherigen R2-Stand (nur wenn lückenlos anschließend, siehe tools/merge_days.py).
+      # kommen aus dem bisherigen R2-Stand (sofern nicht veraltet, siehe tools/merge_days.py).
       - name: Merge mit bisherigem Stand + Metadata
         run: |
           for TYPE in gewitter gefrregen; do
@@ -168,7 +168,8 @@ jobs:
               mkdir -p "old_$TYPE"
               aws s3 sync "s3://$BUCKET/strikecast/$TYPE/" "old_$TYPE/" \
                 --endpoint-url "$R2_ENDPOINT" --exclude "metadata.json"
-              python3 tools/merge_days.py "old_$TYPE" "$TYPE"
+              echo "bisheriger R2-Stand:"; ls "old_$TYPE"
+              python3 tools/merge_days.py "old_$TYPE" "$TYPE" 3
             fi
             python3 tools/meta.py "$TYPE" "$RUN" "$DATE"
           done
@@ -176,18 +177,22 @@ jobs:
       # Erst die Daten, zuletzt die metadata.json, damit Clients nie auf noch fehlende Dateien verweisen
       - name: Upload Gewitter to R2
         run: |
+          # --delete nur beim 00Z-Lauf (alle Tage neu); Teilläufe überschreiben nur ihre Tage
+          DEL=""; [ "$RUN" = "00" ] && DEL="--delete"
           aws s3 sync ./gewitter/ "s3://$BUCKET/strikecast/gewitter/" \
             --endpoint-url "$R2_ENDPOINT" \
-            --exclude "metadata.json" --delete
+            --exclude "metadata.json" $DEL
 
           aws s3 cp ./gewitter/metadata.json "s3://$BUCKET/strikecast/gewitter/metadata.json" \
             --endpoint-url "$R2_ENDPOINT"
 
       - name: Upload Gefrierender Regen to R2
         run: |
+          # --delete nur beim 00Z-Lauf (alle Tage neu); Teilläufe überschreiben nur ihre Tage
+          DEL=""; [ "$RUN" = "00" ] && DEL="--delete"
           aws s3 sync ./gefrregen/ "s3://$BUCKET/strikecast/gefrregen/" \
             --endpoint-url "$R2_ENDPOINT" \
-            --exclude "metadata.json" --delete
+            --exclude "metadata.json" $DEL
 
           aws s3 cp ./gefrregen/metadata.json "s3://$BUCKET/strikecast/gefrregen/metadata.json" \
             --endpoint-url "$R2_ENDPOINT"

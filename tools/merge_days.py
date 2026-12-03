@@ -3,11 +3,14 @@
 merge_days.py  –  übernimmt nicht aktualisierte Tage aus dem bisherigen Stand (R2) in den neuen Ordner.
 
 Teillauf (06Z/12Z/18Z) erzeugt nur tag1 (bzw. tag1+tag2). Die weiteren Tage kommen unverändert aus dem
-vorherigen Stand. Übernommen wird ein alter tagN nur, wenn er lückenlos an den vorherigen Tag anschließt
-(valid_from == valid_to des Vortags). Damit werden veraltete Tage (z. B. nach einem ausgefallenen
-00Z-Lauf) nie an einen neuen Tag gehängt; die Kette bricht dann ab.
+vorherigen Stand. Ein alter tagN wird übernommen, wenn er nicht älter ist als das Ende des vorherigen
+Tags (valid_from >= valid_to des Vortags). Veraltete Tage (z. B. nach einem ausgefallenen 00Z-Lauf)
+werden verworfen.
 
-Aufruf: python merge_days.py <alter_ordner> <neuer_ordner>
+Mit <erwartete_tage> bricht das Skript mit Fehler ab, wenn nach dem Merge weniger Tage vorhanden sind.
+Der Workflow lädt dann nichts hoch, der bisherige Stand in R2 bleibt unverändert.
+
+Aufruf: python merge_days.py <alter_ordner> <neuer_ordner> [<erwartete_tage>]
 Nur Standardbibliothek.
 """
 import json
@@ -36,7 +39,7 @@ def tags(folder):
     return out
 
 
-def merge(old_dir, new_dir):
+def merge(old_dir, new_dir, expect=None):
     new, old = tags(new_dir), tags(old_dir)
     if not new:
         sys.exit(f"{new_dir}: keine neuen tagN gefunden")
@@ -45,8 +48,8 @@ def merge(old_dir, new_dir):
     n = last + 1
     while n in old:
         vf, vt, run = head(old[n])
-        if vf != expected:
-            print(f"  tag{n}: verworfen (beginnt {vf}, erwartet {expected})")
+        if vf < expected:
+            print(f"  tag{n}: verworfen, veraltet (beginnt {vf}, erwartet ab {expected})")
             break
         dest = os.path.join(new_dir, f"tag{n}")
         os.makedirs(dest, exist_ok=True)
@@ -54,10 +57,12 @@ def merge(old_dir, new_dir):
         print(f"  tag{n}: übernommen ({vf} – {vt}, Lauf {run})")
         expected = vt
         n += 1
-    else:
-        if last + 1 not in old:
-            print("  keine älteren Folgetage vorhanden")
+    have = len(tags(new_dir))
+    print(f"  -> {have} Tage nach dem Merge")
+    if expect and have < expect:
+        sys.exit(f"::error::Nur {have} von {expect} Tagen nach dem Merge (R2-Stand unvollständig/veraltet). "
+                 f"Abbruch ohne Upload; zuerst einen 00Z-Lauf ausführen.")
 
 
 if __name__ == "__main__":
-    merge(sys.argv[1], sys.argv[2])
+    merge(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else None)
