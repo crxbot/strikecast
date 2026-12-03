@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin
 
 import requests
+from windows import hmax_for
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -231,15 +232,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=DATA_DEFAULT)
     ap.add_argument("run", nargs="?", help="Lauf UTC, z.B. 2026-11-23T06:00 (Standard: neuester)")
-    ap.add_argument("--hmax", type=int, default=78, help="letzter Schritt in h (Standard 78, stündlich verfügbar bis 78)")
+    ap.add_argument("--hmax", type=int, default=None,
+                    help="letzter Schritt in h (Standard: je Lauf aus tools/windows.py, max. 78)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--probe", action="store_true", help="nur URLs auflisten, nichts laden")
     a = ap.parse_args()
     DATA = Path(a.data)
-    if not 1 <= a.hmax <= 78:
+    if a.hmax is not None and not 1 <= a.hmax <= 78:
         sys.exit("--hmax muss zwischen 1 und 78 liegen (darüber ist ICON-EU nur 3-stündlich)")
 
-    run = pick_run(a.hmax, a.run)
+    run = pick_run(a.hmax or 12, a.run)
+    if a.hmax is None:
+        try:
+            a.hmax = hmax_for(run)
+        except ValueError as e:
+            sys.exit(f"{e} – bitte --hmax angeben")
     print(f"Lauf: {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h (stündlich)")
     jobs = build_jobs(run, a.hmax)
     print(f"{len(jobs)} Dateien")

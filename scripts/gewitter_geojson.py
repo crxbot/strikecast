@@ -18,6 +18,11 @@ import argparse
 import glob
 import json
 import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))   # windows.py
+from windows import run_windows  # noqa: E402
 
 import numpy as np
 import pandas as pd
@@ -258,11 +263,9 @@ def main():
     ap.add_argument("--lut", default=LUT_PATH)
     ap.add_argument("--smooth-km", type=float, default=40.0, help="0 = keine Glättung")
     ap.add_argument("--mode", choices=["24h", "1h", "both"], default="24h")
-    ap.add_argument("--start", type=int, default=None, metavar="UTC_HOUR",
-                    help="optional: 24-h-Fenster zu dieser UTC-Stunde beginnen (Standard: Laufzeit)")
     ap.add_argument("--combine", choices=["union", "max"], default="union",
                     help="union: 1-Π(1-p) über die 1-h-Fenster (Standard); max: Maximum der Fenster")
-    ap.add_argument("--partial", action="store_true", help="auch unvollständige 24-h-Fenster ausgeben")
+    ap.add_argument("--partial", action="store_true", help="auch unvollständige Tagesfenster ausgeben (sonst Abbruch)")
     ap.add_argument("--min-level", type=float, default=5.0,
                     help="Klassen unterhalb dieser Untergrenze [%%] werden weggelassen (Standard 5 -> 0–5 %% entfällt)")
     ap.add_argument("--decimals", type=int, default=3, help="Nachkommastellen der Koordinaten (3 ≈ 100 m)")
@@ -317,18 +320,15 @@ def main():
         for t0, t1, interval, prob in items:
             add_window(smooth(prob, lat, lon, a.smooth_km), t0, t1, interval)
 
-    # --- 24-h-Fenster ---
+    # --- Tagesfenster (Plan je Lauf, siehe tools/windows.py) ---
     if a.mode in ("24h", "both"):
-        ref = run_dt if a.start is None else run_dt.normalize() + pd.Timedelta(hours=a.start)
-        groups = {}
-        for it in items:
-            key = ref + ((it[0] - ref) // pd.Timedelta(hours=24)) * pd.Timedelta(hours=24)
-            groups.setdefault(key, []).append(it)
-        for key, g in sorted(groups.items()):
+        for n, (ws, we) in enumerate(run_windows(run_dt), start=1):
+            g = [x for x in items if x[0] >= ws and x[1] <= we]
+            need = int((we - ws).total_seconds() // 3600)
             hours = sum(x[2] for x in g)
-            if hours < 24 and not a.partial:
-                print(f"  (Fenster ab {key:%d.%m. %H} UTC: nur {hours} h vorhanden, übersprungen; --partial zum Erzwingen)")
-                continue
+            if not g or (hours < need and not a.partial):
+                raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): nur {hours} von {need} h vorhanden "
+                                 f"(--partial zum Erzwingen)")
             p = smooth(combine([x[3] for x in g], a.combine), lat, lon, a.smooth_km)
             add_window(p, g[0][0], g[-1][1], hours)
 

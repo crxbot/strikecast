@@ -54,6 +54,7 @@ def build_meta(out_dir, run, date):
             "valid_from": head["valid_from"],
             "valid_to": head["valid_to"],
             "window_hours": head["window_hours"],
+            "run": head.get("run"),          # Lauf, aus dem dieser Tag stammt (z. B. "20261204 06Z")
         }
         for key in OPTIONAL_KEYS:
             if key in head:

@@ -24,12 +24,17 @@ Aufruf:
   python gefrregen_geojson.py
   python gefrregen_geojson.py --radius-km 15 --temp -0.1 --rain-min 0.1 --pretty
 
-Die 24-h-Fenster beginnen automatisch zur Laufzeit (z.B. Lauf 06Z -> 06Z bis 06Z).
+Die Tagesfenster ergeben sich aus dem Lauf (00Z: 3 Tage, 06Z: 1, 12Z: 2, 18Z: 1; siehe tools/windows.py).
 """
 import argparse
 import glob
 import json
 import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))   # windows.py
+from windows import run_windows  # noqa: E402
 
 import numpy as np
 import pandas as pd
@@ -270,8 +275,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pred", default="data/output")
     ap.add_argument("--out", default="gefrregen", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, ...)")
-    ap.add_argument("--start", type=int, default=None, metavar="UTC_HOUR",
-                    help="optional: 24-h-Fenster zu dieser UTC-Stunde beginnen (Standard: Laufzeit)")
     ap.add_argument("--radius-km", type=float, default=50.0,
                     help="Umkreis: Fläche reicht so weit über jeden Ereignispunkt hinaus")
     ap.add_argument("--smooth-km", type=float, default=0.0, help="zusätzliche Gauß-Glättung, 0 = aus")
@@ -279,7 +282,7 @@ def main():
     ap.add_argument("--rain-min", type=float, default=0.1, help="Regen im 1-h-Fenster >= Wert (mm)")
     ap.add_argument("--clip", default="json/deutschland.json", help="GeoJSON, auf das geschnitten wird")
     ap.add_argument("--no-clip", action="store_true", help="nicht auf --clip zuschneiden")
-    ap.add_argument("--partial", action="store_true", help="auch unvollständige 24-h-Fenster ausgeben")
+    ap.add_argument("--partial", action="store_true", help="auch unvollständige Tagesfenster ausgeben (sonst Abbruch)")
     ap.add_argument("--decimals", type=int, default=3, help="Nachkommastellen der Koordinaten (3 ≈ 100 m)")
     ap.add_argument("--pretty", action="store_true", help="lesbar: Kopf und Features zeilenweise")
     a = ap.parse_args()
@@ -314,18 +317,14 @@ def main():
     if clip is not None:
         inside = contains_xy(clip, *np.meshgrid(lon, lat))   # Gitterpunkte innerhalb des Umrisses
 
-    ref = run_dt if a.start is None else run_dt.normalize() + pd.Timedelta(hours=a.start)
-    groups = {}
-    for it in items:
-        key = ref + ((it[0] - ref) // pd.Timedelta(hours=24)) * pd.Timedelta(hours=24)
-        groups.setdefault(key, []).append(it)
-
     windows = []
-    for key, g in sorted(groups.items()):
+    for n, (ws, we) in enumerate(run_windows(run_dt), start=1):      # Plan je Lauf, siehe tools/windows.py
+        g = [x for x in items if x[0] >= ws and x[1] <= we]
+        need = int((we - ws).total_seconds() // 3600)
         hours = sum(x[2] for x in g)
-        if hours < 24 and not a.partial:
-            print(f"  (Fenster ab {key:%d.%m. %H} UTC: nur {hours} h vorhanden, übersprungen; --partial zum Erzwingen)")
-            continue
+        if not g or (hours < need and not a.partial):
+            raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): nur {hours} von {need} h vorhanden "
+                             f"(--partial zum Erzwingen)")
         t_start, t_end = g[0][0], g[-1][1]
 
         # Gefrierender Regen: Regen bei T2m oder Oberfläche < Schwelle
