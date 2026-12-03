@@ -23,9 +23,10 @@ import argparse
 import datetime as dt
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, unquote, urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -33,11 +34,19 @@ from urllib3.util.retry import Retry
 
 BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 DATA_DEFAULT = "data"
+WORKERS_DEFAULT = 6
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "strikecast/1.0"})
-SESSION.mount("https://", HTTPAdapter(max_retries=Retry(
-    total=4, backoff_factor=1.0, status_forcelist=(429, 500, 502, 503, 504))))
+
+
+def set_pool(size):
+    """Verbindungspool passend zur Worker-Zahl, damit jede Verbindung wiederverwendet wird."""
+    SESSION.mount("https://", HTTPAdapter(pool_maxsize=size, max_retries=Retry(
+        total=4, backoff_factor=1.0, status_forcelist=(429, 500, 502, 503, 504))))
+
+
+set_pool(WORKERS_DEFAULT)
 
 FIELDS = {
     "cape": "CAPE_ML", "cin": "CIN_ML",
@@ -149,7 +158,7 @@ def pick_run(hmax, run_arg):
     sys.exit(f"Kein Lauf mit Schritt {hmax} h gefunden (hmax kleiner wählen?).")
 
 
-def crawl(url, wanted_steps, depth=6):
+def crawl(url, wanted_steps, run_tag, depth=6):
     """Alle .grib2-Links unterhalb url (Verzeichnislisting); nicht benötigte Schritt-Ordner werden übersprungen."""
     try:
         html = SESSION.get(url, timeout=30).text
@@ -162,11 +171,14 @@ def crawl(url, wanted_steps, depth=6):
         m = re.search(r"PT(\d{3})H", l)
         if m and int(m.group(1)) not in wanted_steps:
             continue
+        r = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", unquote(l))
+        if r and r.group(0) != run_tag:                       # fremde Läufe gar nicht erst öffnen
+            continue
         u = urljoin(url, l)
         if l.endswith(".grib2"):
             out.append(u)
         elif l.endswith("/") and depth > 0:
-            out += crawl(u, wanted_steps, depth - 1)
+            out += crawl(u, wanted_steps, run_tag, depth - 1)
     return out
 
 
@@ -184,7 +196,7 @@ def pl_urls(run, key, lev, wanted):
         return {h: pl_url(run, key, lev, h) for h in sorted(wanted)}
     run_tags = (run_str(run), run.strftime("%Y-%m-%dT%H:%M"))
     out = {}
-    for u in crawl(pl_base(key, lev) + "/", wanted):
+    for u in crawl(pl_base(key, lev) + "/", wanted, run_tags[1]):
         if not any(t in u for t in run_tags):                 # nur der gewünschte Lauf
             continue
         m = re.search(r"PT(\d{3})H00M", u)
@@ -193,7 +205,7 @@ def pl_urls(run, key, lev, wanted):
     return out
 
 
-def build_jobs(run, hmax):
+def build_jobs(run, hmax, workers=WORKERS_DEFAULT):
     state_steps = list(range(0, hmax))               # Zustand am Intervallanfang (stündlich)
     prec_steps = list(range(1, hmax + 1))            # akkumulierter Niederschlag am Intervallende
     jobs = []
@@ -205,9 +217,10 @@ def build_jobs(run, hmax):
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
 
     wanted = set(state_steps)
-    for key in PL_KEYS:
-        for lev in PL_LEVELS:
-            urls = pl_urls(run, key, lev, wanted)
+    levels = [(key, lev) for key in PL_KEYS for lev in PL_LEVELS]
+    with ThreadPoolExecutor(workers) as ex:                   # Druckflächen parallel suchen
+        found = ex.map(lambda kl: pl_urls(run, *kl, wanted), levels)
+        for (key, lev), urls in zip(levels, found):
             if not urls:
                 print(f"⚠️  {FIELDS[key]} {lev} hPa: keine Dateien gefunden ({pl_base(key, lev)})", file=sys.stderr)
             for h, u in urls.items():
@@ -232,16 +245,21 @@ def main():
     ap.add_argument("--data", default=DATA_DEFAULT)
     ap.add_argument("run", nargs="?", help="Lauf UTC, z.B. 2026-11-23T06:00 (Standard: neuester)")
     ap.add_argument("--hmax", type=int, default=78, help="letzter Schritt in h (Standard 78, stündlich verfügbar bis 78)")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=WORKERS_DEFAULT, help="parallele Downloads (Standard 6)")
     ap.add_argument("--probe", action="store_true", help="nur URLs auflisten, nichts laden")
     a = ap.parse_args()
     DATA = Path(a.data)
     if not 1 <= a.hmax <= 78:
         sys.exit("--hmax muss zwischen 1 und 78 liegen (darüber ist ICON-EU nur 3-stündlich)")
 
+    if a.workers < 1:
+        sys.exit("--workers muss mindestens 1 sein")
+    set_pool(a.workers)
+
+    t0 = time.monotonic()
     run = pick_run(a.hmax, a.run)
     print(f"Lauf: {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h (stündlich)")
-    jobs = build_jobs(run, a.hmax)
+    jobs = build_jobs(run, a.hmax, a.workers)
     print(f"{len(jobs)} Dateien")
 
     if a.probe:
@@ -253,20 +271,35 @@ def main():
 
     ensure_static(run)
 
+    todo = [(u, d) for u, d in jobs if not (d.exists() and d.stat().st_size > 0)]
+    print(f"{len(jobs) - len(todo)} schon vorhanden, {len(todo)} zu laden ({a.workers} Worker)")
+
     def work(j):
         u, d = j
         try:
-            download(u, d)
-            return None
+            return download(u, d).stat().st_size, None
         except Exception as e:           # noqa: BLE001
-            return f"{u}: {e}"
+            return 0, f"{u}: {e}"
 
+    errs, size, t1 = [], 0, time.monotonic()
     with ThreadPoolExecutor(a.workers) as ex:
-        errs = [e for e in ex.map(work, jobs) if e]
+        futures = [ex.submit(work, j) for j in todo]
+        try:
+            for n, f in enumerate(as_completed(futures), 1):
+                got, err = f.result()
+                size += got
+                if err:
+                    errs.append(err)
+                if n % 100 == 0 or n == len(todo):
+                    sec = max(time.monotonic() - t1, 1e-6)
+                    print(f"  {n}/{len(todo)}  {size / 1e6:.0f} MB  {size / 1e6 / sec:.1f} MB/s", flush=True)
+        except KeyboardInterrupt:
+            ex.shutdown(wait=False, cancel_futures=True)      # Strg+C: wartende Jobs verwerfen
+            raise
     if errs:
         print(f"⚠️  {len(errs)} Fehler, z.B.:\n  " + "\n  ".join(errs[:5]))
         sys.exit(1)
-    print("✅ Download fertig")
+    print(f"✅ Download fertig in {time.monotonic() - t0:.0f} s")
 
 
 DATA = Path(DATA_DEFAULT)
