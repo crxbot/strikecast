@@ -15,11 +15,16 @@ Aufruf:
   python strikecast_download.py 2026-11-23T06:00    # bestimmter Lauf (UTC)
   python strikecast_download.py 2026-11-23T06:00 --hmax 48 --workers 8
 
+Voraussetzung:
+  pip install "httpx[http2]"
+
 Netz-Details:
-  - pro Thread eine requests.Session (Keep-Alive, kein neuer TCP/TLS-Handshake pro Datei)
-  - nach Netzfehlern wird die Session verworfen -> frische Verbindung
+  - EIN gemeinsamer httpx-Client für alle Threads, HTTP/2 (Multiplexing über wenige Verbindungen)
+  - Fallback auf HTTP/1.1 mit Keep-Alive, falls der Server kein HTTP/2 anbietet
+  - Stillstand wird per Read-Timeout erkannt, nicht per fester Gesamtzeit pro Datei
   - 429/503: Retry-After wird beachtet
   - abgebrochene Downloads werden per HTTP-Range aus der .part-Datei fortgesetzt
+  - Kontrolle: Protokollversion und Anzahl echter TCP-Verbindungen werden ausgegeben
 """
 import argparse
 import datetime as dt
@@ -27,17 +32,18 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, urljoin
 
-import requests
-from requests.adapters import HTTPAdapter
+import httpx
 
 BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 DATA_DEFAULT = "data"
 WORKERS_DEFAULT = 8
-FILE_TIMEOUT = 30        # max. Sekunden pro Versuch (~1 MB), danach Abbruch und neue Verbindung
+FILE_TIMEOUT = 120       # max. Sekunden pro Versuch (Notbremse); Stillstand fängt das Read-Timeout ab
+READ_TIMEOUT = 20        # so lange darf eine Verbindung ohne Daten stehen
 TRIES = 4                # Versuche pro Datei
 RETRY_AFTER_MAX = 60     # längste Wartezeit (s) bei 429/503
 
@@ -103,9 +109,15 @@ def list_local_runs(data):
 
 
 # --------------------------------------------------------------------------- Netz
-_tls = threading.local()
-_bytes_lock = threading.Lock()
+_client = None
+_client_lock = threading.Lock()
+_workers = WORKERS_DEFAULT
+
+_stat_lock = threading.Lock()
 _bytes_total = 0
+_versions = Counter()        # Protokollversion -> Anzahl Antworten
+_conns = set()               # lokale (IP, Port) -> je Eintrag eine echte TCP-Verbindung
+_first_seen = False
 
 
 class RetryLater(Exception):
@@ -117,35 +129,72 @@ class RetryLater(Exception):
 
 
 def session():
-    """Eine Session pro Thread -> Keep-Alive, Verbindung bleibt zwischen Dateien offen."""
-    s = getattr(_tls, "s", None)
-    if s is None:
-        s = requests.Session()
-        s.mount("https://", HTTPAdapter(pool_connections=2, pool_maxsize=2))
-        s.mount("http://", HTTPAdapter(pool_connections=2, pool_maxsize=2))
-        _tls.s = s
-    return s
+    """Ein gemeinsamer, threadsicherer Client. HTTP/2 multiplext alle Anfragen über wenige Verbindungen."""
+    global _client
+    with _client_lock:
+        if _client is None:
+            try:
+                import h2  # noqa: F401
+                http2 = True
+            except ImportError:
+                http2 = False
+                print("⚠️  Paket 'h2' fehlt -> nur HTTP/1.1. Installieren: pip install \"httpx[http2]\"")
+            _client = httpx.Client(
+                http2=http2,
+                follow_redirects=True,
+                timeout=httpx.Timeout(connect=10, read=READ_TIMEOUT, write=10, pool=120),
+                limits=httpx.Limits(max_connections=max(_workers, 4),
+                                    max_keepalive_connections=max(_workers, 4),
+                                    keepalive_expiry=60),
+            )
+        return _client
 
 
 def drop_session():
-    """Session wegwerfen, damit der nächste Versuch eine frische Verbindung aufbaut."""
-    s = getattr(_tls, "s", None)
-    if s is not None:
+    """Nur nach schweren Fehlern: Client verwerfen, damit alles frisch aufgebaut wird."""
+    global _client
+    with _client_lock:
+        if _client is not None:
+            try:
+                _client.close()
+            except Exception:                                # noqa: BLE001
+                pass
+        _client = None
+
+
+def note_response(r):
+    """Kontrolle: welche Protokollversion, welche TCP-Verbindung."""
+    global _first_seen
+    with _stat_lock:
+        _versions[r.http_version] += 1
         try:
-            s.close()
+            addr = r.extensions["network_stream"].get_extra_info("client_addr")
+            if addr:
+                _conns.add(tuple(addr))
         except Exception:                                    # noqa: BLE001
             pass
-    _tls.s = None
+        if not _first_seen:
+            _first_seen = True
+            print(f"[Kontrolle] erste Antwort: {r.http_version}, Status {r.status_code}")
+
+
+def conn_report():
+    with _stat_lock:
+        n = sum(_versions.values())
+        c = len(_conns)
+        vers = ", ".join(f"{k}: {v}" for k, v in _versions.items()) or "-"
+    per = f"{n / c:.0f} Requests/Verbindung" if c else "Verbindungen nicht ermittelbar"
+    return f"{vers} | TCP-Verbindungen: {c} | {per}"
 
 
 def add_bytes(n):
     global _bytes_total
-    with _bytes_lock:
+    with _stat_lock:
         _bytes_total += n
 
 
 def bytes_total():
-    with _bytes_lock:
+    with _stat_lock:
         return _bytes_total
 
 
@@ -158,15 +207,17 @@ def retry_after(r, default=5.0):
 
 def url_ok(url):
     try:
-        return session().head(url, timeout=20).status_code == 200
-    except requests.RequestException:
+        r = session().head(url, timeout=20)
+        note_response(r)
+        return r.status_code == 200
+    except httpx.HTTPError:
         drop_session()
         return False
 
 
 def download(url, dest):
-    """Lädt eine Datei. Zu langsam (> FILE_TIMEOUT) oder Fehler -> neue Verbindung, Fortsetzen
-    per Range aus der .part-Datei. Gibt die Dateigröße zurück (0, wenn schon vorhanden)."""
+    """Lädt eine Datei. Stillstand oder Fehler -> neuer Versuch, Fortsetzen per Range aus der
+    .part-Datei. Gibt die Dateigröße zurück (0, wenn schon vorhanden)."""
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 0:
         return 0
@@ -179,7 +230,8 @@ def download(url, dest):
             t0 = time.monotonic()
             pos = tmp.stat().st_size if tmp.exists() else 0
             headers = {"Range": f"bytes={pos}-"} if pos else {}
-            with session().get(url, stream=True, timeout=(5, 10), headers=headers) as r:
+            with session().stream("GET", url, headers=headers) as r:
+                note_response(r)
                 if r.status_code == 404:
                     raise FileNotFoundError(url)
                 if r.status_code == 416:                     # Range passt nicht -> von vorn
@@ -190,9 +242,9 @@ def download(url, dest):
                 r.raise_for_status()
                 mode = "ab" if (pos and r.status_code == 206) else "wb"
                 with open(tmp, mode) as f:
-                    for chunk in r.iter_content(1 << 16):
+                    for chunk in r.iter_raw(1 << 16):
                         if time.monotonic() - t0 > FILE_TIMEOUT:
-                            raise requests.Timeout("zu langsam")
+                            raise httpx.ReadTimeout("Gesamtzeit überschritten")
                         f.write(chunk)
                         add_bytes(len(chunk))
             size = tmp.stat().st_size
@@ -205,8 +257,9 @@ def download(url, dest):
             if attempt == TRIES - 1:
                 raise
             wait = e.wait
-        except (requests.RequestException, OSError):
-            drop_session()                                   # frische Verbindung beim nächsten Versuch
+        except (httpx.HTTPError, OSError):
+            # HTTP/2: httpx baut tote Verbindungen selbst neu auf, ein Reset des ganzen Clients
+            # würde die anderen Worker unnötig stören -> nur Wartezeit, dann nächster Versuch.
             if attempt == TRIES - 1:
                 raise
         time.sleep(wait)
@@ -277,6 +330,7 @@ def ensure_static(run, data):
 
 
 def main():
+    global _workers
     ap = argparse.ArgumentParser()
     ap.add_argument("run", nargs="?", help="Lauf UTC, z.B. 2026-11-23T06:00 (Standard: neuester)")
     ap.add_argument("--data", default=DATA_DEFAULT)
@@ -287,10 +341,12 @@ def main():
         sys.exit("--hmax muss zwischen 1 und 78 liegen")
     if a.workers < 1:
         sys.exit("--workers muss mindestens 1 sein")
+    _workers = a.workers
 
     t0 = time.monotonic()
     run = pick_run(a.hmax, a.run)
     print(f"Lauf: {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h")
+    url_ok(field_url(run, "rain_con", a.hmax))               # Aufwärmen: Verbindung steht vor dem Ansturm
     ensure_static(run, a.data)
 
     jobs = [(u, d) for u, d in build_jobs(run, a.hmax, a.data) if not (d.exists() and d.stat().st_size > 0)]
@@ -301,7 +357,7 @@ def main():
             download(*job)
             return None
         except Exception as e:                               # noqa: BLE001
-            return f"{job[0]}: {e}"
+            return f"{job[0]}: {e!r}"
 
     errs, n = [], 0
     start_b = bytes_total()                                  # statische Felder nicht mitzählen
@@ -319,13 +375,15 @@ def main():
                     total = bytes_total()
                     rate = (total - last_b) / 1e6 / max(now - last_t, 1e-6)
                     print(("\r" if live else "") + f"{n}/{len(jobs)}  {(total - start_b) / 1e6:.0f} MB  "
-                          f"{rate:.1f} MB/s  Fehler {len(errs)}   ", end="" if live else "\n", flush=True)
+                          f"{rate:.1f} MB/s  Fehler {len(errs)}  Verb. {len(_conns)}   ",
+                          end="" if live else "\n", flush=True)
                     last_t, last_b = now, total
         except KeyboardInterrupt:
             ex.shutdown(wait=False, cancel_futures=True)
             raise
     if live and jobs:
         print()
+    print(f"[Kontrolle] {conn_report()}")
     if errs:
         print(f"⚠️  {len(errs)} Fehler, z.B.:\n  " + "\n  ".join(errs[:5]))
         sys.exit(1)
