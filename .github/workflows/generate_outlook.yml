@@ -91,11 +91,25 @@ jobs:
       - name: Metadata erzeugen
         run: python tools/meta.py gewitter "$RUN" "$DATE"
 
+      - name: GeoJSON Gefrierender Regen erzeugen
+        run: python scripts/gefrregen_geojson.py --out gefrregen
+
+      - name: Metadata Gefrierender Regen erzeugen
+        run: python tools/meta.py gefrregen "$RUN" "$DATE"
+
       - name: Upload GeoJSON artifact
         uses: actions/upload-artifact@v7
         with:
           name: strikecast-gewitter
           path: gewitter/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload GeoJSON artifact (Gefrierender Regen)
+        uses: actions/upload-artifact@v7
+        with:
+          name: strikecast-gefrregen
+          path: gefrregen/
           retention-days: 1
           if-no-files-found: error
 
@@ -120,12 +134,36 @@ jobs:
           name: strikecast-gewitter
           path: gewitter
 
+      - name: Download artifact (Gefrierender Regen)
+        uses: actions/download-artifact@v8
+        with:
+          name: strikecast-gefrregen
+          path: gefrregen
+
     # Erst die Daten, zuletzt die metadata.json, damit Clients nie auf noch fehlende Dateien verweisen
       - name: Upload to R2
         run: |
           aws s3 sync ./gewitter/ "s3://$BUCKET/strikecast/gewitter/" \
+            --endpoint-url "$R2_ENDPOINT"
+
+      - name: Upload Gefrierender Regen to R2
+        run: |
+          aws s3 sync ./gefrregen/ "s3://$BUCKET/strikecast/gefrregen/" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --exclude "metadata.json" --delete
+
+          aws s3 cp ./gefrregen/metadata.json "s3://$BUCKET/strikecast/gefrregen/metadata.json" \
             --endpoint-url "$R2_ENDPOINT" \
             --exclude "metadata.json" --delete
 
           aws s3 cp ./gewitter/metadata.json "s3://$BUCKET/strikecast/gewitter/metadata.json" \
+            --endpoint-url "$R2_ENDPOINT"
+
+      - name: Upload Gefrierender Regen to R2
+        run: |
+          aws s3 sync ./gefrregen/ "s3://$BUCKET/strikecast/gefrregen/" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --exclude "metadata.json" --delete
+
+          aws s3 cp ./gefrregen/metadata.json "s3://$BUCKET/strikecast/gefrregen/metadata.json" \
             --endpoint-url "$R2_ENDPOINT"

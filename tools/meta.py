@@ -1,11 +1,11 @@
 """
 Baut metadata.json aus den erzeugten GeoJSON-Dateien (gewitter/tagN/latest.geojson).
 
-Aus dem Kopf jeder Datei werden run, valid_from, valid_to, window_hours und
-max_prob gelesen. Die Polygone selbst kommen nicht in die metadata.json.
+Aus dem Kopf jeder Datei werden valid_from, valid_to, window_hours und
+max_prob (Gewitter) bzw. has_risk (Gefrierender Regen) gelesen. Die Polygone selbst kommen nicht in die metadata.json.
 
-Aufruf: python meta_strikecast.py <ordner> <run> [<datum>]
-Beispiel: python meta_strikecast.py gewitter 12 20261202
+Aufruf: python meta.py <ordner> <run> [<datum>]
+Beispiel: python meta.py gewitter 12 20261202   (oder gefrregen)
 Nur Standardbibliothek.
 """
 import json
@@ -17,6 +17,11 @@ from datetime import datetime, timezone
 TAG_RE = re.compile(r"^tag(\d+)$")
 FILENAME = "latest.geojson"
 
+# Anzeigenamen für Ordner, bei denen capitalize() nicht passt
+DISPLAY_NAMES = {"gefrregen": "Gefrierender Regen"}
+# Je nach Typ steht im Kopf max_prob (Gewitter, Prozentstufen) oder has_risk (Gefr. Regen, eine Fläche)
+OPTIONAL_KEYS = ("max_prob", "has_risk")
+
 
 def read_head(path):
     """Liest die GeoJSON-Datei und gibt nur den Kopf (ohne Features) zurück."""
@@ -27,9 +32,11 @@ def read_head(path):
         sys.exit(f"{path}: nicht lesbar ({e})")
     if data.get("type") != "FeatureCollection":
         sys.exit(f"{path}: keine FeatureCollection")
-    for key in ("valid_from", "valid_to", "window_hours", "max_prob"):
+    for key in ("valid_from", "valid_to", "window_hours"):
         if key not in data:
             sys.exit(f"{path}: Kopf enthält kein '{key}'")
+    if not any(k in data for k in OPTIONAL_KEYS):
+        sys.exit(f"{path}: Kopf enthält weder 'max_prob' noch 'has_risk'")
     return data
 
 
@@ -41,14 +48,17 @@ def build_meta(out_dir, run, date):
         if not m or not os.path.isfile(path):
             continue
         head = read_head(path)
-        days.append({
+        entry = {
             "day": int(m.group(1)),
             "path": f"{name}/{FILENAME}",
             "valid_from": head["valid_from"],
             "valid_to": head["valid_to"],
             "window_hours": head["window_hours"],
-            "max_prob": head["max_prob"],
-        })
+        }
+        for key in OPTIONAL_KEYS:
+            if key in head:
+                entry[key] = head[key]
+        days.append(entry)
     if not days:
         sys.exit(f"Keine tagN/{FILENAME} in {out_dir} gefunden.")
     days.sort(key=lambda d: d["day"])
@@ -56,7 +66,7 @@ def build_meta(out_dir, run, date):
     # type/name kommen vom Ordnernamen (z. B. "gewitter" -> type "gewitter", name "Gewitter")
     folder = os.path.basename(os.path.normpath(out_dir))
     return {
-        "name": folder.capitalize(),
+        "name": DISPLAY_NAMES.get(folder.lower(), folder.capitalize()),
         "type": folder.lower(),
         "run": run,
         "date": date,
