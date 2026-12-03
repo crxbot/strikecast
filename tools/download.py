@@ -14,23 +14,32 @@ Aufruf:
   python strikecast_download.py                     # neuester passender Lauf
   python strikecast_download.py 2026-11-23T06:00    # bestimmter Lauf (UTC)
   python strikecast_download.py 2026-11-23T06:00 --hmax 48 --workers 8
+
+Netz-Details:
+  - pro Thread eine requests.Session (Keep-Alive, kein neuer TCP/TLS-Handshake pro Datei)
+  - nach Netzfehlern wird die Session verworfen -> frische Verbindung
+  - 429/503: Retry-After wird beachtet
+  - abgebrochene Downloads werden per HTTP-Range aus der .part-Datei fortgesetzt
 """
 import argparse
 import datetime as dt
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote, urljoin
 
 import requests
+from requests.adapters import HTTPAdapter
 
 BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 DATA_DEFAULT = "data"
 WORKERS_DEFAULT = 8
-FILE_TIMEOUT = 30        # max. Sekunden pro Datei (~1 MB), danach Abbruch und neue Verbindung
+FILE_TIMEOUT = 30        # max. Sekunden pro Versuch (~1 MB), danach Abbruch und neue Verbindung
 TRIES = 4                # Versuche pro Datei
+RETRY_AFTER_MAX = 60     # längste Wartezeit (s) bei 429/503
 
 FIELDS = {
     "cape": "CAPE_ML", "cin": "CIN_ML",
@@ -94,49 +103,118 @@ def list_local_runs(data):
 
 
 # --------------------------------------------------------------------------- Netz
+_tls = threading.local()
+_bytes_lock = threading.Lock()
+_bytes_total = 0
+
+
+class RetryLater(Exception):
+    """Server will, dass wir warten (429/503) oder die Range war ungültig (416)."""
+
+    def __init__(self, wait, msg=""):
+        super().__init__(msg or f"warte {wait:.0f}s")
+        self.wait = wait
+
+
+def session():
+    """Eine Session pro Thread -> Keep-Alive, Verbindung bleibt zwischen Dateien offen."""
+    s = getattr(_tls, "s", None)
+    if s is None:
+        s = requests.Session()
+        s.mount("https://", HTTPAdapter(pool_connections=2, pool_maxsize=2))
+        s.mount("http://", HTTPAdapter(pool_connections=2, pool_maxsize=2))
+        _tls.s = s
+    return s
+
+
+def drop_session():
+    """Session wegwerfen, damit der nächste Versuch eine frische Verbindung aufbaut."""
+    s = getattr(_tls, "s", None)
+    if s is not None:
+        try:
+            s.close()
+        except Exception:                                    # noqa: BLE001
+            pass
+    _tls.s = None
+
+
+def add_bytes(n):
+    global _bytes_total
+    with _bytes_lock:
+        _bytes_total += n
+
+
+def bytes_total():
+    with _bytes_lock:
+        return _bytes_total
+
+
+def retry_after(r, default=5.0):
+    try:
+        return min(float(r.headers.get("Retry-After", default)), RETRY_AFTER_MAX)
+    except ValueError:
+        return default
+
+
 def url_ok(url):
     try:
-        return requests.head(url, timeout=20).status_code == 200
+        return session().head(url, timeout=20).status_code == 200
     except requests.RequestException:
+        drop_session()
         return False
 
 
 def download(url, dest):
-    """Lädt eine Datei. Zu langsam (> FILE_TIMEOUT) oder Fehler -> neue Verbindung, neuer Versuch.
-    Gibt die geladenen Bytes zurück (0, wenn die Datei schon da war)."""
+    """Lädt eine Datei. Zu langsam (> FILE_TIMEOUT) oder Fehler -> neue Verbindung, Fortsetzen
+    per Range aus der .part-Datei. Gibt die Dateigröße zurück (0, wenn schon vorhanden)."""
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 0:
         return 0
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
+
     for attempt in range(TRIES):
+        wait = 1 + attempt
         try:
             t0 = time.monotonic()
-            with requests.get(url, stream=True, timeout=(5, 10)) as r:
+            pos = tmp.stat().st_size if tmp.exists() else 0
+            headers = {"Range": f"bytes={pos}-"} if pos else {}
+            with session().get(url, stream=True, timeout=(5, 10), headers=headers) as r:
                 if r.status_code == 404:
                     raise FileNotFoundError(url)
+                if r.status_code == 416:                     # Range passt nicht -> von vorn
+                    tmp.unlink(missing_ok=True)
+                    raise RetryLater(0, "416 Range nicht erfüllbar")
+                if r.status_code in (429, 503):
+                    raise RetryLater(retry_after(r), f"HTTP {r.status_code}")
                 r.raise_for_status()
-                with open(tmp, "wb") as f:
+                mode = "ab" if (pos and r.status_code == 206) else "wb"
+                with open(tmp, mode) as f:
                     for chunk in r.iter_content(1 << 16):
                         if time.monotonic() - t0 > FILE_TIMEOUT:
                             raise requests.Timeout("zu langsam")
                         f.write(chunk)
+                        add_bytes(len(chunk))
             size = tmp.stat().st_size
             tmp.replace(dest)
             return size
         except FileNotFoundError:
             tmp.unlink(missing_ok=True)
             raise
-        except (requests.RequestException, OSError):
-            tmp.unlink(missing_ok=True)
+        except RetryLater as e:
             if attempt == TRIES - 1:
                 raise
-            time.sleep(1 + attempt)
+            wait = e.wait
+        except (requests.RequestException, OSError):
+            drop_session()                                   # frische Verbindung beim nächsten Versuch
+            if attempt == TRIES - 1:
+                raise
+        time.sleep(wait)
 
 
 def find_grib(url, depth=5):
     """Erste .grib2-Datei unterhalb eines Verzeichnislistings (für die statischen Felder)."""
-    html = requests.get(url, timeout=30).text
+    html = session().get(url, timeout=30).text
     links = [l for l in re.findall(r'href="([^"?#]+)"', html) if not l.startswith(("/", "."))]
     files = [l for l in links if l.endswith(".grib2")]
     if files:
@@ -220,27 +298,29 @@ def main():
 
     def work(job):
         try:
-            return download(*job), None
+            download(*job)
+            return None
         except Exception as e:                               # noqa: BLE001
-            return 0, f"{job[0]}: {e}"
+            return f"{job[0]}: {e}"
 
-    errs, n, loaded = [], 0, 0
-    last_t, last_b = time.monotonic(), 0
+    errs, n = [], 0
+    start_b = bytes_total()                                  # statische Felder nicht mitzählen
+    last_t, last_b = time.monotonic(), start_b
     live = sys.stdout.isatty()
     with ThreadPoolExecutor(a.workers) as ex:
         try:
             for f in as_completed([ex.submit(work, j) for j in jobs]):
-                size, err = f.result()
+                err = f.result()
                 n += 1
-                loaded += size
                 if err:
                     errs.append(err)
                 now = time.monotonic()
                 if now - last_t >= (1 if live else 10) or n == len(jobs):
-                    rate = (loaded - last_b) / 1e6 / (now - last_t)
-                    print(("\r" if live else "") + f"{n}/{len(jobs)}  {loaded / 1e6:.0f} MB  "
+                    total = bytes_total()
+                    rate = (total - last_b) / 1e6 / max(now - last_t, 1e-6)
+                    print(("\r" if live else "") + f"{n}/{len(jobs)}  {(total - start_b) / 1e6:.0f} MB  "
                           f"{rate:.1f} MB/s  Fehler {len(errs)}   ", end="" if live else "\n", flush=True)
-                    last_t, last_b = now, loaded
+                    last_t, last_b = now, total
         except KeyboardInterrupt:
             ex.shutdown(wait=False, cancel_futures=True)
             raise
