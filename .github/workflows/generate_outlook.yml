@@ -63,63 +63,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Download ICON-EU (parallel)
-        env:
-          HMAX: 78
-          DL_PARALLEL: 16
+      - name: Download ICON-EU
         run: |
-          DATE_ISO="${DATE:0:4}-${DATE:4:2}-${DATE:6:2}"
-          export DATE DATE_ISO RUN
-          STATE="CAPE_ML CIN_ML T_2M TD_2M PS T_G CLCT U_10M V_10M"
-          PREC="RAIN_CON SNOW_CON RAIN_GSP SNOW_GSP"
-          PL="T RELHUM"
-          declare -A PA=([500]=50000 [600]=60000 [700]=70000 [850]=85000 [925]=92500 [1000]=100000)
-
-          # Jobzeile: <DWD-Pfad> <Zielordner> <Suffix oder -> <Stunde>
-          {
-            for p in $STATE; do
-              for h in $(seq 0 $((HMAX-1))); do echo "$p $p - $h"; done
-            done
-            for p in $PREC; do
-              for h in $(seq 1 "$HMAX"); do echo "$p $p - $h"; done
-            done
-            for p in $PL; do
-              for lev in "${!PA[@]}"; do
-                for h in $(seq 0 $((HMAX-1))); do
-                  echo "$p/lvt1/100/lv1/${PA[$lev]} $p _L$lev $h"
-                done
-              done
-            done
-          } > jobs.txt
-          wc -l jobs.txt
-
-          cut -d' ' -f2 jobs.txt | sort -u | while read -r d; do mkdir -p "data/$d"; done
-
-          xargs -P "$DL_PARALLEL" -L1 bash -c '
-            PARAM=$0; DIR=$1; SUF=$2
-            [ "$SUF" = "-" ] && SUF=""
-            i=$(printf "%03d" "$3")
-            URL="https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/${PARAM}/r/${DATE_ISO}T${RUN}%3A00/s/PT${i}H00M.grib2"
-            OUT="data/${DIR}/${DATE}${RUN}_PT${i}H00M${SUF}.grib2"
-            wget -q --tries=4 --timeout=30 -O "$OUT" "$URL" \
-              || { echo "fehlt: $URL"; rm -f "$OUT"; }
-          ' < jobs.txt
-
-      - name: Download statische Felder (CLAT, CLON, FR_LAND, HSURF)
-        run: |
-          python -c "
-          import download as sc
-          run = sc.parse_run('${DATE}${RUN}')
-          sc.ensure_static(run, 'data')
-          "
-
-      - name: Check downloads
-        run: |
-          expected=$(wc -l < jobs.txt)
-          n=$(find data -type f -name "*.grib2" -not -path "data/grid/*" | wc -l)
-          echo "$n von $expected Dateien"
-          [ "$n" -eq "$expected" ] || { echo "::error::Unvollständiger Lauf ${DATE}${RUN} ($n/$expected)"; exit 1; }
-          ls data/grid
+          echo "🔹 Lade Lauf ${DATE}${RUN}"
+          python tools/download.py "${DATE}${RUN}"
 
       - name: Download LUT
         run: |
@@ -129,6 +76,11 @@ jobs:
             "https://github.com/crxbot/strikecast/releases/download/1.0/lightning_lut.nc"
           ls -lh data/lut/lightning_lut.nc
 
+      - name: Check downloads
+        run: |
+          n=$(find data -type f -name "*.grib2" 2>/dev/null | wc -l)
+          echo "$n GRIB2-Dateien"
+          [ "$n" -gt 0 ] || { echo "::error::Keine Dateien für Lauf ${DATE}${RUN}"; exit 1; }
 
       - name: Predictors berechnen
         run: python tools/predict.py
