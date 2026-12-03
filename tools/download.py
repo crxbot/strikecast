@@ -23,8 +23,9 @@ import argparse
 import datetime as dt
 import re
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import quote, unquote, urljoin
 
@@ -104,7 +105,22 @@ def url_ok(url):
         return False
 
 
+LOADED = 0                      # bisher empfangene Bytes (für die Live-Anzeige)
+LOADED_LOCK = threading.Lock()
+
+
+def show_progress(n, total, errors, sec):
+    """Überschreibt immer dieselbe Zeile im Terminal."""
+    part = n / total if total else 1.0
+    bar = "#" * int(25 * part) + "-" * (25 - int(25 * part))
+    eta = f"{int(sec / n * (total - n)) // 60:d}:{int(sec / n * (total - n)) % 60:02d}" if n else "-:--"
+    mb = LOADED / 1e6
+    print(f"\r[{bar}] {part:4.0%}  {n}/{total}  {mb:.0f} MB  {mb / max(sec, 1e-6):.1f} MB/s  "
+          f"Rest ~{eta}  Fehler {errors}   ", end="", flush=True)
+
+
 def download(url, dest):
+    global LOADED
     dest = Path(dest)
     if dest.exists() and dest.stat().st_size > 0:
         return dest
@@ -113,8 +129,10 @@ def download(url, dest):
         r.raise_for_status()
         tmp = dest.with_suffix(".part")
         with open(tmp, "wb") as f:
-            for chunk in r.iter_content(1 << 20):
+            for chunk in r.iter_content(1 << 16):
                 f.write(chunk)
+                with LOADED_LOCK:
+                    LOADED += len(chunk)
         tmp.rename(dest)
     return dest
 
@@ -259,6 +277,7 @@ def main():
     t0 = time.monotonic()
     run = pick_run(a.hmax, a.run)
     print(f"Lauf: {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h (stündlich)")
+    print("Suche Dateien ...", flush=True)
     jobs = build_jobs(run, a.hmax, a.workers)
     print(f"{len(jobs)} Dateien")
 
@@ -277,25 +296,25 @@ def main():
     def work(j):
         u, d = j
         try:
-            return download(u, d).stat().st_size, None
+            download(u, d)
+            return None
         except Exception as e:           # noqa: BLE001
-            return 0, f"{u}: {e}"
+            return f"{u}: {e}"
 
-    errs, size, t1 = [], 0, time.monotonic()
+    errs, n, t1 = [], 0, time.monotonic()
     with ThreadPoolExecutor(a.workers) as ex:
-        futures = [ex.submit(work, j) for j in todo]
+        pending = {ex.submit(work, j) for j in todo}
         try:
-            for n, f in enumerate(as_completed(futures), 1):
-                got, err = f.result()
-                size += got
-                if err:
-                    errs.append(err)
-                if n % 100 == 0 or n == len(todo):
-                    sec = max(time.monotonic() - t1, 1e-6)
-                    print(f"  {n}/{len(todo)}  {size / 1e6:.0f} MB  {size / 1e6 / sec:.1f} MB/s", flush=True)
+            while pending:
+                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                n += len(done)
+                errs += [f.result() for f in done if f.result()]
+                show_progress(n, len(todo), len(errs), time.monotonic() - t1)
         except KeyboardInterrupt:
             ex.shutdown(wait=False, cancel_futures=True)      # Strg+C: wartende Jobs verwerfen
             raise
+    if todo:
+        print()
     if errs:
         print(f"⚠️  {len(errs)} Fehler, z.B.:\n  " + "\n  ".join(errs[:5]))
         sys.exit(1)
