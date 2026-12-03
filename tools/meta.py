@@ -53,7 +53,11 @@ def build_meta(out_dir, run, date):
         sys.exit(f"Keine tagN/{FILENAME} in {out_dir} gefunden.")
     days.sort(key=lambda d: d["day"])
 
+    # type/name kommen vom Ordnernamen (z. B. "gewitter" -> type "gewitter", name "Gewitter")
+    folder = os.path.basename(os.path.normpath(out_dir))
     return {
+        "name": folder.capitalize(),
+        "type": folder.lower(),
         "run": run,
         "date": date,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
