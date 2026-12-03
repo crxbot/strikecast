@@ -6,7 +6,7 @@ Enthält auch alle gemeinsamen Helfer (URLs, Pfade, Download); predict_strikecas
 importiert sie von hier (import strikecast_download as sc). spc_common.py wird nicht mehr gebraucht.
 
 Ablage:
-  data/<PARAMETER>/<Lauf YYYYMMDDHH>_PTxxxH00M.grib2            2D-Felder (T_2M, TD_2M, PS, CAPE_ML, CIN_ML, RAIN_CON, SNOW_CON, ...)
+  data/<PARAMETER>/<Lauf YYYYMMDDHH>_PTxxxH00M.grib2            2D-Felder (T_2M, TD_2M, PS, T_G, RAIN_GSP, RAIN_CON, SNOW_CON, ...)
   data/<PARAMETER>/<Lauf YYYYMMDDHH>_PTxxxH00M_<tag>.grib2      Druckflächen (T, RELHUM auf 500/600/700/850/925/1000 hPa)
   data/grid/<NAME>.grib2                                        CLAT, CLON, FR_LAND, HSURF (statisch)
 
@@ -35,7 +35,7 @@ from urllib3.util.retry import Retry
 
 BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 DATA_DEFAULT = "data"
-WORKERS_DEFAULT = 6
+WORKERS_DEFAULT = 16
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "strikecast/1.0"})
@@ -110,13 +110,14 @@ LOADED_LOCK = threading.Lock()
 
 
 def show_progress(n, total, errors, sec):
-    """Überschreibt immer dieselbe Zeile im Terminal."""
+    """Terminal: überschreibt dieselbe Zeile. Log (GitHub Actions): neue Zeile."""
+    live = sys.stdout.isatty()
     part = n / total if total else 1.0
     bar = "#" * int(25 * part) + "-" * (25 - int(25 * part))
     eta = f"{int(sec / n * (total - n)) // 60:d}:{int(sec / n * (total - n)) % 60:02d}" if n else "-:--"
     mb = LOADED / 1e6
-    print(f"\r[{bar}] {part:4.0%}  {n}/{total}  {mb:.0f} MB  {mb / max(sec, 1e-6):.1f} MB/s  "
-          f"Rest ~{eta}  Fehler {errors}   ", end="", flush=True)
+    print(("\r" if live else "") + f"[{bar}] {part:4.0%}  {n}/{total}  {mb:.0f} MB  {mb / max(sec, 1e-6):.1f} MB/s  "
+          f"Rest ~{eta}  Fehler {errors}   ", end="" if live else "\n", flush=True)
 
 
 def download(url, dest):
@@ -263,7 +264,7 @@ def main():
     ap.add_argument("--data", default=DATA_DEFAULT)
     ap.add_argument("run", nargs="?", help="Lauf UTC, z.B. 2026-11-23T06:00 (Standard: neuester)")
     ap.add_argument("--hmax", type=int, default=78, help="letzter Schritt in h (Standard 78, stündlich verfügbar bis 78)")
-    ap.add_argument("--workers", type=int, default=WORKERS_DEFAULT, help="parallele Downloads (Standard 6)")
+    ap.add_argument("--workers", type=int, default=WORKERS_DEFAULT, help="parallele Downloads (Standard 16)")
     ap.add_argument("--probe", action="store_true", help="nur URLs auflisten, nichts laden")
     a = ap.parse_args()
     DATA = Path(a.data)
@@ -302,6 +303,8 @@ def main():
             return f"{u}: {e}"
 
     errs, n, t1 = [], 0, time.monotonic()
+    every = 0 if sys.stdout.isatty() else 10          # im Log nur alle 10 s
+    shown = t1
     with ThreadPoolExecutor(a.workers) as ex:
         pending = {ex.submit(work, j) for j in todo}
         try:
@@ -309,11 +312,14 @@ def main():
                 done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                 n += len(done)
                 errs += [f.result() for f in done if f.result()]
-                show_progress(n, len(todo), len(errs), time.monotonic() - t1)
+                now = time.monotonic()
+                if now - shown >= every or not pending:
+                    show_progress(n, len(todo), len(errs), now - t1)
+                    shown = now
         except KeyboardInterrupt:
             ex.shutdown(wait=False, cancel_futures=True)      # Strg+C: wartende Jobs verwerfen
             raise
-    if todo:
+    if todo and sys.stdout.isatty():
         print()
     if errs:
         print(f"⚠️  {len(errs)} Fehler, z.B.:\n  " + "\n  ".join(errs[:5]))
