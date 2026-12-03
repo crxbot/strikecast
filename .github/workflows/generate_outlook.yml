@@ -140,19 +140,10 @@ jobs:
           name: strikecast-gefrregen
           path: gefrregen
 
-    # Erst die Daten, zuletzt die metadata.json, damit Clients nie auf noch fehlende Dateien verweisen
-      - name: Upload to R2
+          # Erst die Daten, zuletzt die metadata.json, damit Clients nie auf noch fehlende Dateien verweisen
+      - name: Upload Gewitter to R2
         run: |
           aws s3 sync ./gewitter/ "s3://$BUCKET/strikecast/gewitter/" \
-            --endpoint-url "$R2_ENDPOINT"
-
-      - name: Upload Gefrierender Regen to R2
-        run: |
-          aws s3 sync ./gefrregen/ "s3://$BUCKET/strikecast/gefrregen/" \
-            --endpoint-url "$R2_ENDPOINT" \
-            --exclude "metadata.json" --delete
-
-          aws s3 cp ./gefrregen/metadata.json "s3://$BUCKET/strikecast/gefrregen/metadata.json" \
             --endpoint-url "$R2_ENDPOINT" \
             --exclude "metadata.json" --delete
 
