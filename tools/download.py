@@ -198,7 +198,7 @@ def build_jobs(run, hmax):
     state_steps = list(range(0, hmax))               # Zustand am Intervallanfang (stündlich)
     prec_steps = list(range(1, hmax + 1))            # akkumulierter Niederschlag am Intervallende
     jobs = []
-    for key in ("t2m", "td2m", "ps", "cape", "cin", "tg", "clct", "u10", "v10"):
+    for key in ("t2m", "td2m", "ps", "cape", "cin", "tg"):
         for h in state_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
     for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp"):

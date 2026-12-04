@@ -308,7 +308,7 @@ def main():
         except FileNotFoundError as e:
             print(f"  ⚠️  fehlt, übersprungen: {e}")
             continue
-        tg, clct, u10, v10 = (read_opt(run, k, prev) for k in ("tg", "clct", "u10", "v10"))
+        tg = read_opt(run, "tg", prev)
 
         rain = None
         try:
@@ -336,10 +336,6 @@ def main():
             pred["SNOW_CM"] = snow
         if tg is not None:
             pred["TG"] = tg
-        if clct is not None:
-            pred["CLCT"] = clct
-        if u10 is not None and v10 is not None:
-            pred["WIND10"] = np.hypot(u10, v10)
         save(pred, run, prev, step, a.out)
     print("✅ Fertig")
 
