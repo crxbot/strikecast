@@ -2,15 +2,15 @@
 """
 windows.py  –  Tagesfenster je Modelllauf (einzige Stelle, an der der Plan definiert ist).
 
-Konvektiver Tag = 06 UTC bis 06 UTC. Jeder Lauf aktualisiert nur einen Teil der Tage:
+Konvektiver Tag = 06 UTC bis 06 UTC. Jeder Lauf berechnet ALLE drei Tage neu:
 
-  Lauf   tag1                       tag2                    tag3                    hmax
-  00Z    00 UTC  -> 06 UTC (Folgetag, 30 h)   06 -> 06 (24 h)     06 -> 06 (24 h)     78 h
-  06Z    06 UTC  -> 06 UTC (Folgetag, 24 h)   (kein Update)       (kein Update)       24 h
-  12Z    12 UTC  -> 06 UTC (Folgetag, 18 h)   06 -> 06 (24 h)     (kein Update)       42 h
-  18Z    18 UTC  -> 06 UTC (Folgetag, 12 h)   (kein Update)       (kein Update)       12 h
+  Lauf   tag1                                  tag2            tag3            hmax
+  00Z    00 UTC -> 06 UTC (Folgetag, 30 h)     06 -> 06 (24 h) 06 -> 06 (24 h) 78 h
+  06Z    06 UTC -> 06 UTC (Folgetag, 24 h)     06 -> 06 (24 h) 06 -> 06 (24 h) 72 h
+  12Z    12 UTC -> 06 UTC (Folgetag, 18 h)     06 -> 06 (24 h) 06 -> 06 (24 h) 66 h
+  18Z    18 UTC -> 06 UTC (Folgetag, 12 h)     06 -> 06 (24 h) 06 -> 06 (24 h) 60 h
 
-Nicht aktualisierte Tage bleiben aus dem vorherigen Lauf erhalten (siehe merge_days.py).
+Alle Läufe enden bei 06 UTC des dritten Tages, daher ist kein Merge mit dem alten Stand mehr nötig.
 
 Aufruf (Debug):  python tools/windows.py 2026120412
 """
@@ -21,7 +21,7 @@ DAY_START_UTC = 6                       # Tagesgrenze
 FIRST_END_OFFSET_H = 24 + DAY_START_UTC  # 06 UTC des Folgetags, gemessen ab 00 UTC des Laufdatums
 
 # Anzahl der Tage (tag1, tag2, ...), die der jeweilige Lauf neu berechnet
-DAYS_PER_RUN = {0: 3, 6: 1, 12: 2, 18: 1}
+DAYS_PER_RUN = {0: 3, 6: 3, 12: 3, 18: 3}
 
 
 def run_windows(run):

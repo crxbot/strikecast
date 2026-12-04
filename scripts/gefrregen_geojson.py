@@ -24,7 +24,7 @@ Aufruf:
   python gefrregen_geojson.py
   python gefrregen_geojson.py --radius-km 15 --temp -0.1 --rain-min 0.1 --pretty
 
-Die Tagesfenster ergeben sich aus dem Lauf (00Z: 3 Tage, 06Z: 1, 12Z: 2, 18Z: 1; siehe tools/windows.py).
+Die Tagesfenster ergeben sich aus dem Lauf (jeder Lauf: 3 Tage; siehe tools/windows.py).
 """
 import argparse
 import glob
