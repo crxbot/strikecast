@@ -39,6 +39,7 @@ def read_opt(run, key, h):
         return None
 
 LEVELS = (500, 600, 700, 850, 925, 1000)     # alle geladenen Druckflächen (= sc.PL_LEVELS)
+T_LEVELS = (500, 700, 850, 925, 1000)       # Temperatur: 500 (LI) + MU-Level; T600 wird nicht gebraucht
 RH_LEVELS = (500, 600, 700, 850)             # RHmean (wie bisher; Original mittelt strikt zwischen 500 und 850 -> (600, 700))
 MU_LEVELS = (700, 850, 925, 1000)            # Suchbereich für max. theta-e (MU-Parcel), 700..1000 hPa
 RES = 0.0625
@@ -128,7 +129,7 @@ def read_static(name):
     return out
 
 
-def read_pl(run, key, h):
+def read_pl(run, key, h, levels=LEVELS):
     """Alle Dateien <PARAM>/<Lauf>_PTxxxH00M*.grib2 durchsuchen -> {Level_hPa: 2D-Array} für LEVELS."""
     pat = str(DATA / sc.FIELDS[key] / f"{run:%Y%m%d%H}_{sc.step_name(h)[:-6]}*.grib2")
     files = sorted(glob.glob(pat))
@@ -142,12 +143,12 @@ def read_pl(run, key, h):
         levs = np.where(levs > 2000, levs / 100.0, levs)          # ggf. Pa -> hPa
         if "isobaricInhPa" in da.dims:
             for n, lev in enumerate(levs):
-                if int(round(lev)) in LEVELS:
+                if int(round(lev)) in levels:
                     out[int(round(lev))] = regrid(da.isel(isobaricInhPa=n))
-        elif int(round(levs[0])) in LEVELS:
+        elif int(round(levs[0])) in levels:
             out[int(round(levs[0]))] = regrid(da)
         ds.close()
-    missing = [l for l in LEVELS if l not in out]
+    missing = [l for l in levels if l not in out]
     if missing:
         raise FileNotFoundError(f"{sc.FIELDS[key]} Schritt {h}: Flächen {missing} fehlen")
     return out
@@ -216,7 +217,7 @@ def calc_li(t500, theta_e_parcel):
     return np.clip(t500 - T_guess, -20.0, 20.0)
 
 
-def compute_predictors(t2m, td2m, ps, cape, cin_icon, conv0_mm, conv1_mm, fr_land, hsurf, t_pl, rh_pl):
+def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
     """Alle Eingaben 2D (Süd->Nord). t_pl/rh_pl: {hPa: 2D}. Konvektiver Niederschlag (RAIN_CON+SNOW_CON,
     akkumuliert) in mm (kg/m²) zu Intervallanfang (conv0) und -ende (conv1)."""
     rh_pl = {k: np.clip(v, 0.0, 100.0) for k, v in rh_pl.items()}
@@ -238,9 +239,6 @@ def compute_predictors(t2m, td2m, ps, cape, cin_icon, conv0_mm, conv1_mm, fr_lan
         "RHmean":  rh_mean,
         "mcpr":    mcpr,
         # nur Info / Debug-Block im Bin-Skript:
-        "MU_CAPE": cape,
-        "CIN":     -np.abs(cin_icon),       # ECMWF-Konvention: negativ
-        "z_sfc":   hsurf,
         "PREC_MM": conv_mm,                 # jetzt konvektiver Niederschlag (RAIN_CON+SNOW_CON) im Intervall
         "T2M":     t2m,
         "T850":    t_pl[850],
@@ -290,21 +288,19 @@ def main():
     print(f"=== Strikecast ICON-EU: Lauf {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h ===")
 
     fr_land = read_static("FR_LAND")
-    hsurf = read_static("HSURF")
 
     for prev in range(0, a.hmax):
         step = prev + 1
         print(f"Schritt {prev}h → {step}h")
         try:
             t2m, td2m, ps = (read_2d(run, k, prev) for k in ("t2m", "td2m", "ps"))
-            cape, cin = read_2d(run, "cape", prev), read_2d(run, "cin", prev)
             # cp = RAIN_CON + SNOW_CON, akkumuliert ab Laufbeginn
             if prev == 0:
                 conv0 = np.zeros_like(t2m)
             else:
                 conv0 = read_2d(run, "rain_con", prev) + read_2d(run, "snow_con", prev)
             conv1 = read_2d(run, "rain_con", step) + read_2d(run, "snow_con", step)
-            t_pl, rh_pl = read_pl(run, "t_pl", prev), read_pl(run, "rh_pl", prev)
+            t_pl, rh_pl = read_pl(run, "t_pl", prev, T_LEVELS), read_pl(run, "rh_pl", prev)
         except FileNotFoundError as e:
             print(f"  ⚠️  fehlt, übersprungen: {e}")
             continue
@@ -328,7 +324,7 @@ def main():
             print(f"  ⚠️  Schnee fehlt: {e}")
 
     
-        pred = compute_predictors(t2m, td2m, ps, cape, cin, conv0, conv1, fr_land, hsurf, t_pl, rh_pl)
+        pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl)
         pred["TD2M"] = td2m
         if rain is not None:
             pred["RAIN_MM"] = rain

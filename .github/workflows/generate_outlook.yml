@@ -101,7 +101,7 @@ jobs:
           step() { printf "PT%03dH00M" "$1"; }
 
           # Zustandsfelder: Schritte 0..HMAX-1
-          for P in T_2M TD_2M PS CAPE_ML CIN_ML T_G; do
+          for P in T_2M TD_2M PS T_G; do
             mkdir -p "data/$P"
             for ((h=0; h<HMAX; h++)); do
               echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
@@ -119,7 +119,9 @@ jobs:
           # Druckflächen: Schritte 0..HMAX-1 (Level-Ordner in Pa)
           for P in T RELHUM; do
             mkdir -p "data/$P"
-            for LEV in 500 600 700 850 925 1000; do
+            # T: 500 (LI) + 700..1000 (MU-Parcel); RELHUM zusätzlich 600 (RHmean)
+            LEVS="500 700 850 925 1000"; [ "$P" = "RELHUM" ] && LEVS="500 600 700 850 925 1000"
+            for LEV in $LEVS; do
               PA=$((LEV * 100))
               for ((h=0; h<HMAX; h++)); do
                 echo "$BASE/$P/lvt1/100/lv1/$PA/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h)_L${LEV}.grib2" >> "$JOBS"
@@ -141,7 +143,7 @@ jobs:
             return 1
           }
           mkdir -p data/grid
-          for P in CLAT CLON FR_LAND HSURF; do
+          for P in CLAT CLON FR_LAND; do
             U=$(find_grib "$BASE/$P/r/$RUNTAG/") || { echo "::error::Statisches Feld $P nicht gefunden"; exit 1; }
             echo "statisch: $P <- $U"
             curl -fsS --retry 3 -o "data/grid/$P.grib2" "$U"
