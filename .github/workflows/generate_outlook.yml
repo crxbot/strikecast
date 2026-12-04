@@ -83,10 +83,85 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Download ICON-EU
+        env:
+          DL_PARALLEL: 16
         run: |
-          echo "🔹 Lade Lauf ${DATE}${RUN}"
-          python tools/windows.py "${DATE}${RUN}"
-          python tools/download.py "${DATE}${RUN}"          # Schritte (hmax) ergeben sich aus dem Lauf
+          set -euo pipefail
+          RUNID="${DATE}${RUN}"
+          RUNTAG="${DATE:0:4}-${DATE:4:2}-${DATE:6:2}T${RUN}:00"
+          BASE="https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
+
+          echo "🔹 Lade Lauf ${RUNID}"
+          python tools/windows.py "$RUNID"
+          HMAX=$(python tools/windows.py "$RUNID" | awk '/^hmax:/{print $2}')
+          echo "hmax = $HMAX"
+
+          # ---- Jobliste: "URL ZIELDATEI" ------------------------------------
+          JOBS=jobs.txt; : > "$JOBS"
+          step() { printf "PT%03dH00M" "$1"; }
+
+          # Zustandsfelder: Schritte 0..HMAX-1
+          for P in T_2M TD_2M PS CAPE_ML CIN_ML T_G; do
+            mkdir -p "data/$P"
+            for ((h=0; h<HMAX; h++)); do
+              echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
+            done
+          done
+
+          # Akkumulierter Niederschlag: Schritte 1..HMAX
+          for P in RAIN_CON SNOW_CON RAIN_GSP SNOW_GSP; do
+            mkdir -p "data/$P"
+            for ((h=1; h<=HMAX; h++)); do
+              echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
+            done
+          done
+
+          # Druckflächen: Schritte 0..HMAX-1 (Level-Ordner in Pa)
+          for P in T RELHUM; do
+            mkdir -p "data/$P"
+            for LEV in 500 600 700 850 925 1000; do
+              PA=$((LEV * 100))
+              for ((h=0; h<HMAX; h++)); do
+                echo "$BASE/$P/lvt1/100/lv1/$PA/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h)_L${LEV}.grib2" >> "$JOBS"
+              done
+            done
+          done
+          echo "$(wc -l < "$JOBS") Dateien"
+
+          # ---- Statische Felder (Verzeichnislisting, wie find_grib in Python) ----
+          find_grib() {
+            local url=$1 depth=${2:-4} html f d
+            html=$(curl -fsS --retry 3 "$url") || return 1
+            f=$(grep -o 'href="[^"?#/.][^"?#]*\.grib2"' <<<"$html" | head -1 | sed 's/href="//;s/"$//' || true)
+            if [ -n "$f" ]; then echo "${url}${f}"; return 0; fi
+            [ "$depth" -eq 0 ] && return 1
+            for d in $(grep -o 'href="[^"?#/.][^"?#]*/"' <<<"$html" | sed 's/href="//;s/"$//' | sort -r || true); do
+              find_grib "${url}${d}" $((depth-1)) && return 0
+            done
+            return 1
+          }
+          mkdir -p data/grid
+          for P in CLAT CLON FR_LAND HSURF; do
+            U=$(find_grib "$BASE/$P/r/$RUNTAG/") || { echo "::error::Statisches Feld $P nicht gefunden"; exit 1; }
+            echo "statisch: $P <- $U"
+            curl -fsS --retry 3 -o "data/grid/$P.grib2" "$U"
+          done
+
+          # ---- Paralleler Download ------------------------------------------
+          : > failed.txt
+          export FAILED_FILE="$PWD/failed.txt"
+          xargs -P "$DL_PARALLEL" -L1 bash -c '
+            URL=$0; OUT=$1
+            wget -q --tries=3 --timeout=60 -O "$OUT" "$URL" \
+              || { rm -f "$OUT"; echo "$URL" >> "$FAILED_FILE"; }
+          ' < "$JOBS"
+
+          if [ -s failed.txt ]; then
+            echo "::error::$(wc -l < failed.txt) Dateien fehlgeschlagen, z. B.:"
+            head -5 failed.txt
+            exit 1
+          fi
+          echo "✅ Download fertig: $(find data -name '*.grib2' | wc -l) Dateien"
 
       - name: Download LUT
         run: |
