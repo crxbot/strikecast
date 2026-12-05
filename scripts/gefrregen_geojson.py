@@ -9,6 +9,10 @@ Es gibt keine Prozent-Stufen mehr: Eingezeichnet wird nur die Fläche, in der ge
 Regen auftreten könnte, also überall dort, wo im Umkreis (--radius-km) mindestens ein
 Gitterpunkt des Modells gefrierenden Regen zeigt.
 
+Die Fläche wird über den Abstand zum nächsten Ereignispunkt (km) bestimmt. Dieses glatte
+Abstandsfeld wird fein hochinterpoliert (--upsample) und bei Abstand = radius konturiert.
+Ergebnis: runde Kreisbögen statt Treppen, ohne dass Fläche verloren geht.
+
 Regen = RAIN_GSP + RAIN_CON (ohne Schnee/Graupel), im Prädiktor als RAIN_MM (mm pro 1-h-Fenster).
 Benötigt in predictors_*.nc die Variablen RAIN_MM und T2M. Optional: TG (sonst nur T2m-Kriterium).
 
@@ -22,7 +26,7 @@ has_risk im Kopf bezieht sich nur auf Gitterpunkte innerhalb des Umrisses. --no-
 
 Aufruf:
   python gefrregen_geojson.py
-  python gefrregen_geojson.py --radius-km 15 --temp -0.1 --rain-min 0.1 --pretty
+  python gefrregen_geojson.py --radius-km 15 --temp -0.1 --rain-min 0.1 --upsample 5 --pretty
 
 Die Tagesfenster ergeben sich aus dem Lauf (jeder Lauf: 3 Tage; siehe tools/windows.py).
 """
@@ -40,7 +44,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from contourpy import FillType, contour_generator
-from scipy.ndimage import convolve, gaussian_filter
+from scipy.ndimage import distance_transform_edt, zoom
 from shapely import contains_xy, make_valid
 from shapely.errors import GEOSException
 from shapely.geometry import MultiPolygon, Polygon, mapping, shape
@@ -50,37 +54,39 @@ from shapely.ops import unary_union
 TITLE = "Gefrierender Regen"
 
 # Eine einzige Fläche: überall, wo im Umkreis mind. ein Gitterpunkt das Ereignis zeigt
-LEVELS = np.array([5.0 , 100.0])      # > 0 % (0.01 gegen Rundungsrauschen)
+LEVELS = np.array([5.0, 100.0])      # Kontur bei 5 (entspricht Abstand = radius)
 CLASS_NAMES = ["Gefrierender Regen möglich"]
 COLORS = ["#1e88e5"]
 
 
 # -------------------------------------------------------
-# Umkreis / Glättung
+# Risikofeld (Abstand -> runde Konturen)
 # -------------------------------------------------------
-def neighbourhood(event, lat, lon, radius_km):
-    """event: bool/0-1 2D -> Anteil der Ereignispunkte im elliptischen Umkreis in % (0..100).
-    Werte > 0 bedeuten: im Umkreis tritt das Ereignis mindestens einmal auf."""
-    dlat = abs(float(lat[1] - lat[0]))
-    dlon = abs(float(lon[1] - lon[0]))
-    coslat = np.cos(np.radians(float(np.mean(lat))))
-    ry = radius_km / (111.0 * dlat)
-    rx = radius_km / (111.0 * coslat * dlon)
-    y, x = np.mgrid[-int(np.ceil(ry)):int(np.ceil(ry)) + 1, -int(np.ceil(rx)):int(np.ceil(rx)) + 1]
-    k = ((x / max(rx, 1e-6)) ** 2 + (y / max(ry, 1e-6)) ** 2 <= 1.0).astype(np.float64)
-    k /= k.sum()
-    return np.clip(convolve(event.astype(np.float64), k, mode="nearest") * 100.0, 0.0, 100.0)
+def risk_field(event, lat, lon, radius_km, upsample=4):
+    """Abstand zum nächsten Ereignispunkt (km) -> Feld mit Werten 0..100, dessen
+    LEVELS[0]-Kontur exakt bei Abstand = radius liegt.
+    Gibt (Feld grob, Feld fein, lat_fein, lon_fein) zurück."""
+    dlat_km = abs(float(lat[1] - lat[0])) * 111.0
+    dlon_km = abs(float(lon[1] - lon[0])) * 111.0 * np.cos(np.radians(float(np.mean(lat))))
 
+    if event.any():
+        d = distance_transform_edt(~event, sampling=(dlat_km, dlon_km))
+    else:
+        d = np.full(event.shape, 1e6)
 
-def smooth(prob, lat, lon, smooth_km):
-    """Gauß-Glättung in km (Längengrad mit cos(lat) korrigiert)."""
-    if smooth_km <= 0:
-        return prob
-    dlat = abs(float(lat[1] - lat[0]))
-    dlon = abs(float(lon[1] - lon[0]))
-    coslat = np.cos(np.radians(float(np.mean(lat))))
-    sig = (smooth_km / (111.0 * dlat), smooth_km / (111.0 * coslat * dlon))
-    return np.clip(gaussian_filter(prob, sigma=sig, mode="nearest"), 0.0, 100.0)
+    k = (100.0 - LEVELS[0]) / radius_km            # d=0 -> 100, d=radius -> LEVELS[0]
+
+    def to_val(dist):
+        return np.clip(LEVELS[0] + (radius_km - dist) * k, 0.0, 100.0)
+
+    coarse = to_val(d)
+    if upsample <= 1:
+        return coarse, coarse, lat, lon
+
+    d_fine = np.clip(zoom(d, upsample, order=3, mode="nearest"), 0.0, None)
+    lat_f = np.linspace(lat[0], lat[-1], d_fine.shape[0])
+    lon_f = np.linspace(lon[0], lon[-1], d_fine.shape[1])
+    return coarse, to_val(d_fine), lat_f, lon_f
 
 
 # -------------------------------------------------------
@@ -192,7 +198,7 @@ def prob_to_features(prob, lat, lon, min_level=0, decimals=3):
         lo, hi = float(LEVELS[i]), float(LEVELS[i + 1])
         if lo < min_level:
             continue
-        hi_eff = hi + 1e-6 if i == len(LEVELS) - 2 else hi   # 100 % mit einschließen
+        hi_eff = hi + 1e-6 if i == len(LEVELS) - 2 else hi   # 100 mit einschließen
         points_list, offsets_list = gen.filled(lo, hi_eff)
 
         polys = []
@@ -277,7 +283,8 @@ def main():
     ap.add_argument("--out", default="gefrregen", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, ...)")
     ap.add_argument("--radius-km", type=float, default=50.0,
                     help="Umkreis: Fläche reicht so weit über jeden Ereignispunkt hinaus")
-    ap.add_argument("--smooth-km", type=float, default=0.0, help="zusätzliche Gauß-Glättung, 0 = aus")
+    ap.add_argument("--upsample", type=int, default=4,
+                    help="Verfeinerung des Gitters für runde Konturen (1 = aus, 4-6 empfohlen)")
     ap.add_argument("--temp", type=float, default=-0.1, help="Schwelle T2m / Oberfläche (°C), Kriterium: < Wert")
     ap.add_argument("--rain-min", type=float, default=0.1, help="Regen im 1-h-Fenster >= Wert (mm)")
     ap.add_argument("--clip", default="json/deutschland.json", help="GeoJSON, auf das geschnitten wird")
@@ -336,8 +343,9 @@ def main():
                 cold |= tg_c < a.temp
             ice |= (rain >= a.rain_min) & cold
 
-        p = smooth(neighbourhood(ice, lat, lon, a.radius_km), lat, lon, a.smooth_km)
-        feats = prob_to_features(p, lat, lon, decimals=a.decimals)
+        # Abstandsfeld: grob für has_risk, fein für runde Konturen
+        p, p_fine, lat_f, lon_f = risk_field(ice, lat, lon, a.radius_km, a.upsample)
+        feats = prob_to_features(p_fine, lat_f, lon_f, decimals=a.decimals)
         p_win = p
         if clip is not None:
             feats = clip_features(feats, clip, a.decimals)
