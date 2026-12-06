@@ -1,32 +1,51 @@
 #!/usr/bin/env python3
 """
-gefrregen_geojson.py  –  Gefrierender Regen als GeoJSON (eine einzige Risikofläche)
-  Gefrierender Regen = Regen bei T2m < -0.1 °C ODER T_Erdoberfläche < -0.1 °C
+gefrregen_geojson.py  –  Gefrierender Regen als GeoJSON
+  Gefrierender Regen = Regen bei T2m < Schwelle ODER T_Erdoberfläche < Schwelle
 
-Eigenständig (kein Import aus gewitter_geojson.py).
+Eigenständig (kein Import aus gewitter_geojson.py). Zwei Modi (--mode):
 
-Es gibt keine Prozent-Stufen mehr: Eingezeichnet wird nur die Fläche, in der gefrierender
-Regen auftreten könnte, also überall dort, wo im Umkreis (--radius-km) mindestens ein
-Gitterpunkt des Modells gefrierenden Regen zeigt.
+  prob (Standard)  Nachbarschaftswahrscheinlichkeit aus EINEM deterministischen Lauf (kein echtes Ensemble)
+  area             eine einzige Risikofläche: überall, wo im Umkreis (--radius-km) mind. ein Gitterpunkt
+                   gefrierenden Regen zeigt (harte Schwellen, Abstandsfeld)
 
-Die Fläche wird über den Abstand zum nächsten Ereignispunkt (km) bestimmt. Dieses glatte
-Abstandsfeld wird fein hochinterpoliert (--upsample) und bei Abstand = radius konturiert.
-Ergebnis: runde Kreisbögen statt Treppen, ohne dass Fläche verloren geht.
+Modus prob:
+  1. Weiche Schwellen (statt hartem Ja/Nein), je Gitterpunkt und Stunde:
+       p_cold = max( expit((temp - T2m)/w), expit((temp - TG)/w) )     w = --soft-width (°C)
+       p_rain = clip(Regen / --rain-min, 0, 1)
+       p_ev   = p_rain * p_cold
+  2. Zeitliche Unschärfe: p_ev einer Stunde = Maximum über alle Stunden im Abstand <= --time-tol h.
+  3. Fenster (Tag): Maximum über alle Stunden des Fensters ("irgendwann im Fenster").
+  4. Nachbarschaft: Mittelwert von p_ev über einen Kreis mit --radius-km (am Rand normiert),
+     danach leichte Gauß-Glättung (--sigma-km) und feine Hochinterpolation (--upsample).
+  5. Konturen bei PROB_LEVELS (Prozent) -> gefüllte Flächen (Polygon/MultiPolygon, Löcher korrekt).
+  Das Ergebnis ist ein "Modell-Signal" in Prozent, keine kalibrierte Wahrscheinlichkeit.
+
+Modus area:
+  Harte Schwellen (T < --temp, Regen >= --rain-min) -> Abstand zum nächsten Ereignispunkt (km),
+  fein hochinterpoliert (--upsample) und bei Abstand = --radius-km konturiert. Keine Prozent-Stufen.
+  (--time-tol, --soft-width und --sigma-km wirken in diesem Modus nicht.)
 
 Regen = RAIN_GSP + RAIN_CON (ohne Schnee/Graupel), im Prädiktor als RAIN_MM (mm pro 1-h-Fenster).
 Benötigt in predictors_*.nc die Variablen RAIN_MM und T2M. Optional: TG (sonst nur T2m-Kriterium).
 
-Pro Fenster entsteht ein Feature (Polygon/MultiPolygon, Löcher korrekt)
-mit den Properties: label, color, fill.
+Properties je Feature:
+  prob:  label, color, fill, prob_min, prob_max
+  area:  label, color, fill
 Ausgabe: <out>/tag1/latest.geojson, <out>/tag2/latest.geojson, ...
-Gültigkeit (valid_from/valid_to, UTC), run, window_hours und has_risk stehen einmal im Kopf.
+Gültigkeit (valid_from/valid_to, UTC), run, window_hours, has_risk, method (und im Modus prob max_prob)
+stehen einmal im Kopf.
 
 Die Polygone werden auf den Umriss aus --clip (Standard json/deutschland.json) geschnitten;
-has_risk im Kopf bezieht sich nur auf Gitterpunkte innerhalb des Umrisses. --no-clip schaltet das ab.
+has_risk/max_prob im Kopf beziehen sich nur auf Gitterpunkte innerhalb des Umrisses. --no-clip schaltet das ab.
+
+Mit --partial werden unvollständige Tagesfenster ausgegeben und Tagesfenster ganz ohne Daten
+übersprungen (die Tagesnummer bleibt dabei stabil: tag3 bleibt tag3).
 
 Aufruf:
   python gefrregen_geojson.py
-  python gefrregen_geojson.py --radius-km 15 --temp -0.1 --rain-min 0.1 --upsample 5 --pretty
+  python gefrregen_geojson.py --radius-km 25 --time-tol 1 --soft-width 0.7 --upsample 5 --pretty
+  python gefrregen_geojson.py --mode area --radius-km 15 --upsample 5 --pretty
 
 Die Tagesfenster ergeben sich aus dem Lauf (jeder Lauf: 3 Tage; siehe tools/windows.py).
 """
@@ -44,7 +63,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from contourpy import FillType, contour_generator
-from scipy.ndimage import distance_transform_edt, zoom
+from scipy.ndimage import convolve, distance_transform_edt, gaussian_filter, zoom
+from scipy.special import expit
 from shapely import contains_xy, make_valid
 from shapely.errors import GEOSException
 from shapely.geometry import MultiPolygon, Polygon, mapping, shape
@@ -53,18 +73,94 @@ from shapely.ops import unary_union
 
 TITLE = "Gefrierender Regen"
 
-# Eine einzige Fläche: überall, wo im Umkreis mind. ein Gitterpunkt das Ereignis zeigt
-LEVELS = np.array([5.0, 100.0])      # Kontur bei 5 (entspricht Abstand = radius)
-CLASS_NAMES = ["Gefrierender Regen möglich"]
-COLORS = ["#1e88e5"]
+# --- Modus prob: Wahrscheinlichkeitsklassen (Prozent)
+PROB_LEVELS = np.array([5.0, 10.0, 20.0, 40.0, 60.0, 80.0, 100.0])
+PROB_COLORS = ["#bbdefb", "#64b5f6", "#1e88e5", "#1565c0", "#7b1fa2", "#4a148c"]
+PROB_METHOD = "Nachbarschaftswahrscheinlichkeit eines Modelllaufs (kein Ensemble)"
+
+
+def prob_names():
+    names = []
+    for i in range(len(PROB_LEVELS) - 1):
+        lo, hi = int(PROB_LEVELS[i]), int(PROB_LEVELS[i + 1])
+        names.append(f"≥ {lo} %" if i == len(PROB_LEVELS) - 2 else f"{lo}–{hi} %")
+    return names
+
+
+# --- Modus area: eine einzige Fläche (Kontur bei 5 entspricht Abstand = radius)
+AREA_LEVELS = np.array([5.0, 100.0])
+AREA_NAMES = ["Gefrierender Regen möglich"]
+AREA_COLORS = ["#1e88e5"]
+AREA_METHOD = "Umkreis um Gitterpunkte mit gefrierendem Regen (harte Schwellen)"
 
 
 # -------------------------------------------------------
-# Risikofeld (Abstand -> runde Konturen)
+# Modus prob: Ereigniswahrscheinlichkeit (weiche Schwellen)
+# -------------------------------------------------------
+def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width):
+    """Weiche Variante von 'Regen >= rain_min UND (T2m < temp ODER TG < temp)' -> 0..1."""
+    w = max(float(soft_width), 1e-6)
+    p_cold = expit((temp - t2m_c) / w)
+    if tg_c is not None:
+        p_cold = np.maximum(p_cold, expit((temp - tg_c) / w))
+    p_rain = np.clip(rain / max(float(rain_min), 1e-9), 0.0, 1.0)
+    return (p_rain * p_cold).astype(np.float32)
+
+
+def time_max(items, tol_h):
+    """Je Zeitschritt das Maximum über alle Zeitschritte mit |Δt| <= tol_h Stunden -> Liste von Feldern.
+    items: Tupel (t_start, t_end, interval, feld)."""
+    if tol_h <= 0:
+        return [x[3] for x in items]
+    tol = pd.Timedelta(hours=float(tol_h))
+    out = []
+    for x in items:
+        nb = [y[3] for y in items if abs(y[0] - x[0]) <= tol]
+        out.append(np.maximum.reduce(nb))
+    return out
+
+
+def circular_kernel(radius_km, dlat_km, dlon_km):
+    """Kreisförmiger Kernel (Summe = 1) auf dem Gitter."""
+    ry = max(int(np.ceil(radius_km / dlat_km)), 0)
+    rx = max(int(np.ceil(radius_km / dlon_km)), 0)
+    y, x = np.mgrid[-ry:ry + 1, -rx:rx + 1]
+    k = (((y * dlat_km) ** 2 + (x * dlon_km) ** 2) <= radius_km ** 2).astype(float)
+    if k.sum() == 0:
+        k[ry, rx] = 1.0
+    return k / k.sum()
+
+
+def prob_field(p_event, lat, lon, radius_km, sigma_km=10.0, upsample=4):
+    """p_event (0..1) -> Nachbarschaftswahrscheinlichkeit in Prozent.
+    Gibt (Feld grob, Feld fein, lat_fein, lon_fein) zurück."""
+    dlat_km = abs(float(lat[1] - lat[0])) * 111.0
+    dlon_km = abs(float(lon[1] - lon[0])) * 111.0 * np.cos(np.radians(float(np.mean(lat))))
+
+    kern = circular_kernel(radius_km, dlat_km, dlon_km)
+    num = convolve(p_event.astype(np.float64), kern, mode="constant", cval=0.0)
+    den = convolve(np.ones_like(p_event, dtype=np.float64), kern, mode="constant", cval=0.0)
+    nep = num / np.maximum(den, 1e-12)                       # am Gitterrand normiert
+
+    if sigma_km and sigma_km > 0:
+        nep = gaussian_filter(nep, sigma=(sigma_km / dlat_km, sigma_km / dlon_km), mode="nearest")
+
+    coarse = np.clip(nep * 100.0, 0.0, 100.0)
+    if upsample <= 1:
+        return coarse, coarse, lat, lon
+
+    fine = np.clip(zoom(coarse, upsample, order=3, mode="nearest"), 0.0, 100.0)
+    lat_f = np.linspace(lat[0], lat[-1], fine.shape[0])
+    lon_f = np.linspace(lon[0], lon[-1], fine.shape[1])
+    return coarse, fine, lat_f, lon_f
+
+
+# -------------------------------------------------------
+# Modus area: Abstand -> runde Konturen
 # -------------------------------------------------------
 def risk_field(event, lat, lon, radius_km, upsample=4):
     """Abstand zum nächsten Ereignispunkt (km) -> Feld mit Werten 0..100, dessen
-    LEVELS[0]-Kontur exakt bei Abstand = radius liegt.
+    AREA_LEVELS[0]-Kontur exakt bei Abstand = radius liegt.
     Gibt (Feld grob, Feld fein, lat_fein, lon_fein) zurück."""
     dlat_km = abs(float(lat[1] - lat[0])) * 111.0
     dlon_km = abs(float(lon[1] - lon[0])) * 111.0 * np.cos(np.radians(float(np.mean(lat))))
@@ -74,10 +170,10 @@ def risk_field(event, lat, lon, radius_km, upsample=4):
     else:
         d = np.full(event.shape, 1e6)
 
-    k = (100.0 - LEVELS[0]) / radius_km            # d=0 -> 100, d=radius -> LEVELS[0]
+    k = (100.0 - AREA_LEVELS[0]) / radius_km            # d=0 -> 100, d=radius -> AREA_LEVELS[0]
 
     def to_val(dist):
-        return np.clip(LEVELS[0] + (radius_km - dist) * k, 0.0, 100.0)
+        return np.clip(AREA_LEVELS[0] + (radius_km - dist) * k, 0.0, 100.0)
 
     coarse = to_val(d)
     if upsample <= 1:
@@ -188,17 +284,18 @@ def _ring(pts, ccw, nd):
     return np.round(pts, nd).tolist()
 
 
-def prob_to_features(prob, lat, lon, min_level=0, decimals=3):
-    """Füllkontur der Risikofläche -> Liste von GeoJSON-Features (ohne Zeitinfo)."""
+def field_to_features(field, lat, lon, levels, names, colors, with_prob, min_level=0, decimals=3):
+    """Füllkonturen eines 0..100-Feldes -> Liste von GeoJSON-Features (ohne Zeitinfo).
+    with_prob=True: zusätzlich prob_min/prob_max in den Properties."""
     gen = contour_generator(np.asarray(lon, float), np.asarray(lat, float),
-                            np.asarray(prob, float), name="serial",
+                            np.asarray(field, float), name="serial",
                             fill_type=FillType.OuterOffset)
     features = []
-    for i in range(len(LEVELS) - 1):
-        lo, hi = float(LEVELS[i]), float(LEVELS[i + 1])
+    for i in range(len(levels) - 1):
+        lo, hi = float(levels[i]), float(levels[i + 1])
         if lo < min_level:
             continue
-        hi_eff = hi + 1e-6 if i == len(LEVELS) - 2 else hi   # 100 mit einschließen
+        hi_eff = hi + 1e-6 if i == len(levels) - 2 else hi   # 100 mit einschließen
         points_list, offsets_list = gen.filled(lo, hi_eff)
 
         polys = []
@@ -216,24 +313,25 @@ def prob_to_features(prob, lat, lon, min_level=0, decimals=3):
 
         geom = ({"type": "Polygon", "coordinates": polys[0]} if len(polys) == 1
                 else {"type": "MultiPolygon", "coordinates": polys})
-        features.append({
-            "type": "Feature",
-            "properties": {
-                "label": CLASS_NAMES[i],
-                "color": COLORS[i], "fill": COLORS[i],
-            },
-            "geometry": geom,
-        })
+        props = {"label": names[i], "color": colors[i], "fill": colors[i]}
+        if with_prob:
+            props.update({"prob_min": int(lo), "prob_max": int(hi)})
+        features.append({"type": "Feature", "properties": props, "geometry": geom})
     return features
 
 
-def make_window(t0_utc, t1_utc, hours, prob):
-    return {
+def make_window(t0_utc, t1_utc, hours, field, levels, method, with_prob):
+    pmax = float(np.nanmax(field))
+    w = {
         "valid_from": f"{t0_utc:%Y-%m-%dT%H:%M:%S}Z",
         "valid_to": f"{t1_utc:%Y-%m-%dT%H:%M:%S}Z",
         "window_hours": int(hours),
-        "has_risk": bool(np.nanmax(prob) >= LEVELS[0]),
+        "has_risk": bool(pmax >= levels[0]),
     }
+    if with_prob:
+        w["max_prob"] = int(round(pmax))
+    w["method"] = method
+    return w
 
 
 def _j(x):
@@ -259,18 +357,21 @@ def write_geojson(path, window, features, run_str, title=TITLE, compact=False):
 
 
 def write_days(outdir, windows, run_str, compact=False, filename="latest.geojson"):
-    """Tag n -> <outdir>/tag<n>/latest.geojson; alte, nicht mehr belegte tagN-Ordner werden geleert."""
-    paths = []
-    for n, (w, feats) in enumerate(windows, start=1):
+    """windows: Liste von (n, window, features). Tag n -> <outdir>/tag<n>/latest.geojson.
+    Die Tagesnummer n bleibt stabil, auch wenn ein Tag übersprungen wurde.
+    Alte tagN-Dateien, die in diesem Lauf nicht belegt wurden, werden entfernt."""
+    paths, keep = [], set()
+    for n, w, feats in windows:
         d = os.path.join(outdir, f"tag{n}")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, filename)
         write_geojson(path, w, feats, run_str, compact=compact)
         paths.append(path)
-    n = len(windows) + 1
-    while os.path.exists(os.path.join(outdir, f"tag{n}", filename)):   # Reste älterer Läufe entfernen
-        os.remove(os.path.join(outdir, f"tag{n}", filename))
-        n += 1
+        keep.add(n)
+    for p in glob.glob(os.path.join(outdir, "tag*", filename)):   # Reste älterer Läufe entfernen
+        num = os.path.basename(os.path.dirname(p))[3:]
+        if num.isdigit() and int(num) not in keep:
+            os.remove(p)
     return paths
 
 
@@ -279,21 +380,43 @@ def write_days(outdir, windows, run_str, compact=False, filename="latest.geojson
 # -------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["prob", "area"], default="prob",
+                    help="prob = Nachbarschaftswahrscheinlichkeit (Prozentklassen), "
+                         "area = eine einzige Risikofläche (harte Schwellen)")
     ap.add_argument("--pred", default="data/output")
     ap.add_argument("--out", default="gefrregen", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, ...)")
-    ap.add_argument("--radius-km", type=float, default=50.0,
-                    help="Umkreis: Fläche reicht so weit über jeden Ereignispunkt hinaus")
+    ap.add_argument("--radius-km", type=float, default=None,
+                    help="prob: Nachbarschaftsradius (Standard 25); "
+                         "area: Fläche reicht so weit über jeden Ereignispunkt hinaus (Standard 50)")
+    ap.add_argument("--time-tol", type=float, default=1.0,
+                    help="[prob] zeitliche Unschärfe in Stunden (Ereignis zählt auch ±Wert h früher/später; 0 = aus)")
+    ap.add_argument("--soft-width", type=float, default=0.7,
+                    help="[prob] Breite der weichen Temperaturschwelle in °C (kleiner = härter)")
+    ap.add_argument("--sigma-km", type=float, default=10.0,
+                    help="[prob] Gauß-Glättung des Wahrscheinlichkeitsfeldes in km (0 = aus)")
     ap.add_argument("--upsample", type=int, default=4,
                     help="Verfeinerung des Gitters für runde Konturen (1 = aus, 4-6 empfohlen)")
-    ap.add_argument("--temp", type=float, default=-0.1, help="Schwelle T2m / Oberfläche (°C), Kriterium: < Wert")
-    ap.add_argument("--rain-min", type=float, default=0.1, help="Regen im 1-h-Fenster >= Wert (mm)")
+    ap.add_argument("--temp", type=float, default=-0.1,
+                    help="Schwelle T2m / Oberfläche (°C). prob: Mitte der weichen Schwelle (p_cold = 50 %%); "
+                         "area: Kriterium < Wert")
+    ap.add_argument("--rain-min", type=float, default=0.1,
+                    help="Regen im 1-h-Fenster (mm). prob: ab hier p_rain = 100 %% (darunter linear); "
+                         "area: Kriterium >= Wert")
     ap.add_argument("--clip", default="json/deutschland.json", help="GeoJSON, auf das geschnitten wird")
     ap.add_argument("--no-clip", action="store_true", help="nicht auf --clip zuschneiden")
-    ap.add_argument("--partial", action="store_true", help="auch unvollständige Tagesfenster ausgeben (sonst Abbruch)")
+    ap.add_argument("--partial", action="store_true",
+                    help="auch unvollständige Tagesfenster ausgeben und Fenster ohne Daten überspringen (sonst Abbruch)")
     ap.add_argument("--decimals", type=int, default=3, help="Nachkommastellen der Koordinaten (3 ≈ 100 m)")
     ap.add_argument("--pretty", action="store_true", help="lesbar: Kopf und Features zeilenweise")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+
+    is_prob = a.mode == "prob"
+    radius = a.radius_km if a.radius_km is not None else (25.0 if is_prob else 50.0)
+    levels = PROB_LEVELS if is_prob else AREA_LEVELS
+    names = prob_names() if is_prob else AREA_NAMES
+    colors = PROB_COLORS if is_prob else AREA_COLORS
+    method = PROB_METHOD if is_prob else AREA_METHOD
 
     files = sorted(glob.glob(os.path.join(a.pred, "predictors_*.nc")))
     if not files:
@@ -301,6 +424,7 @@ def main():
 
     clip = None if a.no_clip else load_clip(a.clip)
 
+    # (t_start, t_end, interval_h, rain, t2m_c, tg_c)
     items, lat, lon, run_str, run_dt = [], None, None, "?", None
     for fn in files:
         ds = xr.open_dataset(fn)
@@ -320,44 +444,66 @@ def main():
         ds.close()
     items.sort(key=lambda x: x[0])
 
+    # Modus prob: weiche Ereigniswahrscheinlichkeit je Zeitschritt + zeitliche Unschärfe
+    # (auch über Fenstergrenzen hinweg)
+    p_smooth = None
+    if is_prob:
+        p_items = [(x[0], x[1], x[2], event_prob(x[3], x[4], x[5], a.temp, a.rain_min, a.soft_width))
+                   for x in items]
+        p_smooth = time_max(p_items, a.time_tol)
+
     inside = None
     if clip is not None:
         inside = contains_xy(clip, *np.meshgrid(lon, lat))   # Gitterpunkte innerhalb des Umrisses
 
     windows = []
     for n, (ws, we) in enumerate(run_windows(run_dt), start=1):      # Plan je Lauf, siehe tools/windows.py
-        g = [x for x in items if x[0] >= ws and x[1] <= we]
+        idx = [i for i, x in enumerate(items) if x[0] >= ws and x[1] <= we]
         need = int((we - ws).total_seconds() // 3600)
-        hours = sum(x[2] for x in g)
-        if not g or (hours < need and not a.partial):
+        hours = sum(items[i][2] for i in idx)
+
+        if not idx:
+            if a.partial:
+                print(f"  ⚠️  tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): keine Daten, übersprungen")
+                continue
+            raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): keine Daten vorhanden "
+                             f"(--partial zum Überspringen)")
+        if hours < need and not a.partial:
             raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): nur {hours} von {need} h vorhanden "
                              f"(--partial zum Erzwingen)")
-        t_start, t_end = g[0][0], g[-1][1]
+        t_start, t_end = items[idx[0]][0], items[idx[-1]][1]
 
-        # Gefrierender Regen: Regen bei T2m oder Oberfläche < Schwelle
-        ice = np.zeros_like(g[0][3], dtype=bool)
-        for x in g:
-            rain, t2m_c, tg_c = x[3:]
-            cold = t2m_c < a.temp
-            if tg_c is not None:
-                cold |= tg_c < a.temp
-            ice |= (rain >= a.rain_min) & cold
+        if is_prob:
+            # Fenster: Maximum über alle Stunden ("irgendwann im Fenster")
+            p_event = np.maximum.reduce([p_smooth[i] for i in idx])
+            # grob für has_risk/max_prob, fein für runde Konturen
+            p, p_fine, lat_f, lon_f = prob_field(p_event, lat, lon, radius, a.sigma_km, a.upsample)
+        else:
+            # Gefrierender Regen (hart): Regen bei T2m oder Oberfläche < Schwelle
+            ice = np.zeros_like(items[idx[0]][3], dtype=bool)
+            for i in idx:
+                rain, t2m_c, tg_c = items[i][3:]
+                cold = t2m_c < a.temp
+                if tg_c is not None:
+                    cold |= tg_c < a.temp
+                ice |= (rain >= a.rain_min) & cold
+            p, p_fine, lat_f, lon_f = risk_field(ice, lat, lon, radius, a.upsample)
 
-        # Abstandsfeld: grob für has_risk, fein für runde Konturen
-        p, p_fine, lat_f, lon_f = risk_field(ice, lat, lon, a.radius_km, a.upsample)
-        feats = prob_to_features(p_fine, lat_f, lon_f, decimals=a.decimals)
+        feats = field_to_features(p_fine, lat_f, lon_f, levels, names, colors,
+                                  with_prob=is_prob, decimals=a.decimals)
         p_win = p
         if clip is not None:
             feats = clip_features(feats, clip, a.decimals)
             if inside.any():
-                p_win = np.where(inside, p, np.nan)          # has_risk nur innerhalb des Clips
-        w = make_window(t_start, t_end, hours, p_win)
-        windows.append((w, feats))
-        print(f"  + {w['valid_from']} – {w['valid_to']}  ({hours} h, "
-              f"Risiko: {'ja' if w['has_risk'] else 'nein'}, {len(feats)} Fläche(n))")
+                p_win = np.where(inside, p, np.nan)          # has_risk/max_prob nur innerhalb des Clips
+        w = make_window(t_start, t_end, hours, p_win, levels, method, with_prob=is_prob)
+        windows.append((n, w, feats))
+        extra = f", max {w['max_prob']} %" if is_prob else ""
+        print(f"  + tag{n}: {w['valid_from']} – {w['valid_to']}  ({hours} h, "
+              f"Risiko: {'ja' if w['has_risk'] else 'nein'}{extra}, {len(feats)} Fläche(n))")
 
     if not windows:
-        raise SystemExit("Kein Fenster erzeugt (evtl. --partial verwenden)")
+        raise SystemExit("Kein Fenster erzeugt (Daten liegen außerhalb aller Fenster von run_windows)")
     for pth in write_days(a.out, windows, run_str, compact=not a.pretty):
         print(f"  → {pth}")
 
