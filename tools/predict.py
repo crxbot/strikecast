@@ -203,18 +203,16 @@ def calc_mu_parcel(t_pl, rh_pl, ps_Pa, t2m, td2m):
     return best_theta, best_q
 
 
-def calc_li(t500, theta_e_parcel):
-    """Lifted Index: T_env(500) minus T eines feuchtadiabatisch gehobenen Parcels mit gegebenem theta-e."""
-    Lv = 2.5e6
-    T_guess = t500.copy()
-    for _ in range(6):
-        es_500 = es_buck(T_guess)
-        q_sat_500 = np.clip(0.622 * es_500 / (500.0 - es_500), 0.0, 0.06)
-        theta_e_guess = theta_ep_bolton(T_guess, 500.0, q_sat_500)
-        dtheta_dT = theta_e_guess / T_guess * (1.0 + Lv * q_sat_500 / (rd * T_guess))
-        T_guess = T_guess + (theta_e_parcel - theta_e_guess) / np.maximum(dtheta_dT, 1e-6)
-        T_guess = np.clip(T_guess, 200.0, 320.0)
-    return np.clip(t500 - T_guess, -20.0, 20.0)
+def calc_li(t500, theta_e_parcel, n=40):
+    lo, hi = np.full_like(t500, 200.0), np.full_like(t500, 330.0)
+    for _ in range(n):
+        mid = 0.5 * (lo + hi)
+        e = es_buck(mid)
+        qs = np.clip(0.622 * e / (500.0 - e), 0.0, 0.06)
+        f = theta_ep_bolton(mid, 500.0, qs) - theta_e_parcel
+        hi = np.where(f > 0, mid, hi)
+        lo = np.where(f > 0, lo, mid)
+    return np.clip(t500 - 0.5 * (lo + hi), -20.0, 20.0)
 
 
 def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
