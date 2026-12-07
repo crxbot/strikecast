@@ -116,6 +116,14 @@ jobs:
             done
           done
 
+          # Schnee-Outlook (3 x 24 h): Schritte hinter HMAX nur für SNOW_CON/SNOW_GSP (12Z/18Z: 72 h)
+          SNOW_EXTRA=$(python tools/windows.py "$RUNID" | sed -n 's/^snow_extra://p')
+          for P in SNOW_CON SNOW_GSP; do
+            for h in $SNOW_EXTRA; do
+              echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
+            done
+          done
+
           # Druckflächen: Schritte 0..HMAX-1 (Level-Ordner in Pa)
           for P in T RELHUM; do
             mkdir -p "data/$P"
@@ -188,6 +196,9 @@ jobs:
       - name: GeoJSON Gefrierender Regen erzeugen
         run: python scripts/gefrregen_geojson.py --out gefrregen
 
+      - name: GeoJSON Schnee erzeugen
+        run: python scripts/schnee_geojson.py --out schnee
+
       - name: Upload GeoJSON artifact
         uses: actions/upload-artifact@v7
         with:
@@ -201,6 +212,14 @@ jobs:
         with:
           name: strikecast-gefrregen
           path: gefrregen/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload GeoJSON artifact (Schnee)
+        uses: actions/upload-artifact@v7
+        with:
+          name: strikecast-schnee
+          path: schnee/
           retention-days: 1
           if-no-files-found: error
 
@@ -235,10 +254,16 @@ jobs:
           name: strikecast-gefrregen
           path: gefrregen
 
+      - name: Download artifact (Schnee)
+        uses: actions/download-artifact@v8
+        with:
+          name: strikecast-schnee
+          path: schnee
+
       # Jeder Lauf (00/06/12/18Z) erzeugt alle Tage neu -> kein Merge mit dem R2-Stand nötig
       - name: Metadata
         run: |
-          for TYPE in gewitter gefrregen; do
+          for TYPE in gewitter gefrregen schnee; do
             echo "== $TYPE (Lauf ${DATE}${RUN}Z)"
             python3 tools/meta.py "$TYPE" "$RUN" "$DATE"
           done
@@ -262,4 +287,14 @@ jobs:
             --exclude "metadata.json" --delete
 
           aws s3 cp ./gefrregen/metadata.json "s3://$BUCKET/strikecast/gefrregen/metadata.json" \
+            --endpoint-url "$R2_ENDPOINT"
+
+      - name: Upload Schnee to R2
+        run: |
+          # Jeder Lauf ersetzt alle Tage -> --delete räumt alte Dateien auf
+          aws s3 sync ./schnee/ "s3://$BUCKET/strikecast/schnee/" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --exclude "metadata.json" --delete
+
+          aws s3 cp ./schnee/metadata.json "s3://$BUCKET/strikecast/schnee/metadata.json" \
             --endpoint-url "$R2_ENDPOINT"

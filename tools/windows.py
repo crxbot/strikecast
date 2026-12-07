@@ -22,6 +22,7 @@ FIRST_END_OFFSET_H = 24 + DAY_START_UTC  # 06 UTC des Folgetags, gemessen ab 00 
 
 # Anzahl der Tage (tag1, tag2, ...), die der jeweilige Lauf neu berechnet
 DAYS_PER_RUN = {0: 3, 6: 3, 12: 3, 18: 3}
+SNOW_DAYS = 3                            # Schnee-Outlook: 3 x 24 h (siehe snow_windows)
 
 
 def run_windows(run):
@@ -38,6 +39,18 @@ def run_windows(run):
     return out
 
 
+def snow_windows(run):
+    """Schnee: immer volle 24 h ab Laufstunde (06Z-Lauf: 06 -> 06 UTC), für tag1..tag3."""
+    return [(run + timedelta(hours=24 * i), run + timedelta(hours=24 * (i + 1))) for i in range(SNOW_DAYS)]
+
+
+def snow_extra_steps(run):
+    """Schritte (h), die für Schnee zusätzlich zu 1..hmax_for(run) geladen werden müssen.
+    SNOW_GSP/SNOW_CON sind ab Laufbeginn akkumuliert -> es reichen die Fenstergrenzen."""
+    hmax = hmax_for(run)
+    return [h for h in (24 * n for n in range(1, SNOW_DAYS + 1)) if h > hmax]
+
+
 def hmax_for(run):
     """Letzter benötigter Vorhersageschritt (h) des Laufs."""
     return int((run_windows(run)[-1][1] - run).total_seconds() // 3600)
@@ -48,3 +61,6 @@ if __name__ == "__main__":
     for n, (s, e) in enumerate(run_windows(r), start=1):
         print(f"tag{n}: {s:%Y-%m-%d %H}Z -> {e:%Y-%m-%d %H}Z  ({int((e - s).total_seconds() // 3600)} h)")
     print("hmax:", hmax_for(r))
+    for n, (s, e) in enumerate(snow_windows(r), start=1):
+        print(f"schnee tag{n}: {s:%Y-%m-%d %H}Z -> {e:%Y-%m-%d %H}Z  (24 h)")
+    print("snow_extra:", *snow_extra_steps(r))
