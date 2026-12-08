@@ -42,7 +42,7 @@ jobs:
           else
             case $HOUR in
               03|04|05) RUN=00 ;;
-              09|10|11|12|13)       RUN=06 ;;
+              09|10|11|14)       RUN=06 ;;
               15|16|17)       RUN=12 ;;
               21|22|23)       RUN=18 ;;
               *) echo "::error::Kein passender Run zu dieser Uhrzeit (UTC $HOUR)"; exit 1 ;;
