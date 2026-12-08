@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin
 
 import requests
-from windows import hmax_for, snow_extra_steps
+from windows import hmax_for
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -205,10 +205,6 @@ def build_jobs(run, hmax):
         for h in prec_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
 
-    for key in ("snow_con", "snow_gsp"):              # Schnee-Outlook: fehlende Fenstergrenzen (12Z/18Z)
-        for h in snow_extra_steps(run):
-            if h > hmax:
-                jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
 
     wanted = set(state_steps)
     for key in PL_KEYS:

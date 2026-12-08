@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-schnee_geojson.py  –  Neuschnee je 24 h als GeoJSON
+schnee_geojson.py  –  Neuschnee je Tagesfenster als GeoJSON
 
-Klassen (cm/24 h): 0,1–5 | 5–10 | 10–20 | 20–40 | ≥ 40
+Klassen (cm im Fenster): 1–5 | 5–10 | 10–20 | 20–40 | ≥ 40
 
-Fenster: immer volle 24 h ab Laufstunde (siehe snow_windows in tools/windows.py), z. B. 06Z-Lauf:
-  tag1 06 UTC -> 06 UTC (Folgetag), tag2 und tag3 jeweils die nächsten 24 h.
+Fenster: dieselben Zeiträume wie bei Gewitter/Gefrierendem Regen (run_windows in tools/windows.py).
+Es zählt nur der Schnee, der im jeweiligen Zeitraum fällt, keine festen 24 h:
+  00Z: tag1 00 -> 06 UTC Folgetag (30 h) | 06Z: 06 -> 06 (24 h) | 12Z: 12 -> 06 (18 h) | 18Z: 18 -> 06 (12 h)
+  tag2 und tag3 immer 06 -> 06 UTC (24 h).
 
-Liest direkt die GRIB-Dateien in data/ (nicht die predictors_*.nc, die bei 12Z/18Z vor 72 h enden):
-  Neuschnee = (SNOW_GSP + SNOW_CON am Fensterende) - (dasselbe am Fensteranfang)
-Umrechnung mm Wasseräquivalent -> cm über SNOW_CM_PER_MM aus tools/predict.py (1.0 = Verhältnis 10:1).
+Liest nur noch die predictors_*.nc (--pred, Standard data/output) und summiert das Feld SNOW_CM
+(Neuschnee in cm je 1-h-Fenster, von tools/predict.py aus SNOW_GSP + SNOW_CON berechnet) über das Fenster.
+Die Umrechnung mm Wasseräquivalent -> cm (SNOW_CM_PER_MM, 1.0 = Verhältnis 10:1) steht in tools/predict.py.
 Radius: je Gitterpunkt zählt das MAXIMUM im Umkreis von --radius-km (Standard 15), danach leichte Glättung.
 Die Karte zeigt also "bis zu X cm in der Nähe"; auch max_cm bezieht sich darauf.
 Setzen/Schmelzen ist nicht berücksichtigt (gefallener Schnee, nicht Schneehöhe am Boden).
@@ -18,20 +20,20 @@ Ausgabe: <out>/tag1/latest.geojson, tag2, tag3
 Kopf: name, run, unit, valid_from, valid_to, window_hours, has_risk, max_cm, method
 Properties je Feature: label, color, fill, cm_min, cm_max (null bei der obersten Klasse)
 
-Aufruf: python scripts/schnee_geojson.py [--out schnee] [--pretty]
+Aufruf: python scripts/schnee_geojson.py [--pred data/output] [--out schnee] [--pretty]
 """
 import argparse
+import glob
 import os
 import sys
-from datetime import timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))   # windows.py, predict.py
-import download as sc  # noqa: E402
-import predict  # noqa: E402
-from windows import snow_windows  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))   # windows.py
+from windows import run_windows  # noqa: E402
 
 import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import xarray as xr  # noqa: E402
 from scipy.ndimage import gaussian_filter, maximum_filter, zoom  # noqa: E402
 from shapely import contains_xy  # noqa: E402
 from shapely.geometry import MultiPolygon, mapping, shape  # noqa: E402
@@ -44,15 +46,27 @@ TITLE = "Schneefall"
 LEVELS = np.array([1.0, 5.0, 10.0, 20.0, 40.0, 10000.0])
 NAMES = ["1–5 cm", "5–10 cm", "10–20 cm", "20–40 cm", "≥ 40 cm"]
 COLORS = ["#b3e5fc", "#42a5f5", "#1a4fb4", "#7b1fa2", "#e91e63"]
-METHOD = "Neuschnee aus SNOW_GSP + SNOW_CON eines Modelllaufs (10:1, ohne Setzen/Schmelzen)"   # Radius wird in main() angehängt
+METHOD = "Neuschnee im Zeitfenster aus SNOW_GSP + SNOW_CON eines Modelllaufs (10:1, ohne Setzen/Schmelzen)"   # Radius wird in main() angehängt
 
 
-def accumulated(run, h):
-    """Seit Laufbeginn gefallener Schnee (cm) bei Schritt h."""
-    if h == 0:
-        return np.zeros((predict.TARGET_LAT.size, predict.TARGET_LON.size), dtype=np.float32)
-    total = predict.read_2d(run, "snow_gsp", h) + predict.read_2d(run, "snow_con", h)
-    return total * predict.SNOW_CM_PER_MM
+def load_snow(pred_dir):
+    """Liest alle predictors_*.nc -> (Liste (t_start, t_ende, interval_h, SNOW_CM), lat, lon, Lauf als Timestamp)."""
+    files = sorted(glob.glob(os.path.join(pred_dir, "predictors_*.nc")))
+    if not files:
+        raise SystemExit(f"Keine predictors_*.nc in {pred_dir}")
+    items, lat, lon, run = [], None, None, None
+    for fn in files:
+        ds = xr.open_dataset(fn)
+        if "SNOW_CM" not in ds:
+            raise SystemExit("SNOW_CM fehlt in den predictors_*.nc -> tools/predict.py (mit --clean) erneut laufen lassen.")
+        run = pd.Timestamp(f"{ds.attrs['date']} {str(ds.attrs['run'])[:2]}:00")
+        lat, lon = ds["latitude"].values, ds["longitude"].values
+        t = pd.to_datetime(ds["time"].values)
+        interval = int(ds.attrs.get("interval_hours", 1))
+        items.append((t[0], t[-1], interval, ds["SNOW_CM"].isel(time=0).values.astype(np.float64)))
+        ds.close()
+    items.sort(key=lambda x: x[0])
+    return items, lat, lon, run
 
 
 def neighborhood_max(field, radius_km, dlat_km, dlon_km):
@@ -75,7 +89,7 @@ def repair(feats):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data")
+    ap.add_argument("--pred", default="data/output", help="Ordner mit predictors_*.nc")
     ap.add_argument("--out", default="schnee", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, tag3)")
     ap.add_argument("--radius-km", type=float, default=15.0, help="Maximum im Umkreis (0 = aus)")
     ap.add_argument("--sigma-km", type=float, default=5.0, help="leichte Gauß-Glättung (0 = aus)")
@@ -86,26 +100,21 @@ def main():
     ap.add_argument("--pretty", action="store_true", help="lesbar: Kopf und Features zeilenweise")
     a = ap.parse_args()
 
-    predict.DATA = Path(a.data)
-    runs = sc.list_local_runs(a.data)
-    if not runs:
-        raise SystemExit(f"Keine lokalen Läufe in {a.data}/ gefunden")
-    run = runs[-1].astimezone(timezone.utc)
-
-    lat, lon = predict.TARGET_LAT, predict.TARGET_LON
+    items, lat, lon, run = load_snow(a.pred)
     dlat_km = abs(float(lat[1] - lat[0])) * 111.0
     dlon_km = abs(float(lon[1] - lon[0])) * 111.0 * np.cos(np.radians(float(np.mean(lat))))
 
     clip = None if a.no_clip else load_clip(a.clip)
     inside = None if clip is None else contains_xy(clip, *np.meshgrid(lon, lat))
 
-    for n, (ws, we) in enumerate(snow_windows(run), start=1):
+    for n, (ws, we) in enumerate(run_windows(run), start=1):
         h0 = int((ws - run).total_seconds() // 3600)
         h1 = int((we - run).total_seconds() // 3600)
-        try:
-            snow = np.maximum(accumulated(run, h1) - accumulated(run, h0), 0.0).astype(np.float64)
-        except FileNotFoundError as e:
-            raise SystemExit(f"tag{n}: Datei fehlt: {e}")
+        idx = [x for x in items if x[0] >= ws and x[1] <= we]
+        if sum(x[2] for x in idx) < h1 - h0:
+            raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): Fenster unvollständig "
+                             f"({sum(x[2] for x in idx)} von {h1 - h0} h in den predictors_*.nc)")
+        snow = np.sum([x[3] for x in idx], axis=0)           # cm Neuschnee im Fenster
 
         if a.radius_km > 0:
             snow = neighborhood_max(snow, a.radius_km, dlat_km, dlon_km)
@@ -133,10 +142,10 @@ def main():
         vmax = float(np.nanmax(values))
 
         window = {
-            "unit": "cm/24h",
+            "unit": "cm",
             "valid_from": f"{ws:%Y-%m-%dT%H:%M:%S}Z",
             "valid_to": f"{we:%Y-%m-%dT%H:%M:%S}Z",
-            "window_hours": 24,
+            "window_hours": h1 - h0,
             "has_risk": bool(vmax >= LEVELS[0]),
             "max_cm": round(vmax, 1),
             "method": METHOD + (f", Maximum im Umkreis von {a.radius_km:g} km" if a.radius_km > 0 else ""),

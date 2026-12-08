@@ -12,6 +12,8 @@ Berechnet werden nur die Größen, die die LUT braucht:
                    die Druckflächen 700..1000 hPa (Flächen in den untersten 50 hPa bzw. unter dem Boden
                    werden ausgeschlossen); Fallback auf das 2-m-Parcel, wenn keine Fläche übrig bleibt.
   mcpr:            konvektiver Niederschlag cp = RAIN_CON + SNOW_CON (Differenz zweier Schritte)
+  SNOW_CM:         Neuschnee im 1-h-Fenster in cm = (SNOW_GSP + SNOW_CON) * SNOW_CM_PER_MM (Differenz zweier Schritte);
+                   schnee_geojson.py summiert nur noch dieses Feld über das Tagesfenster
 
 Eingabe (von strikecast_download.py):
   data/<PARAM>/<Lauf>_PTxxxH00M.grib2, Druckflächen: data/T, data/RELHUM, Statisches: data/grid/
@@ -312,6 +314,7 @@ def main():
         except FileNotFoundError as e:
             print(f"  ⚠️  Regen fehlt: {e}")
 
+        # Neuschnee im 1-h-Fenster (cm) = (SNOW_GSP + SNOW_CON) * SNOW_CM_PER_MM, Differenz zweier Schritte
         snow = None
         try:
             s0 = (np.zeros_like(t2m) if prev == 0
@@ -321,13 +324,12 @@ def main():
         except FileNotFoundError as e:
             print(f"  ⚠️  Schnee fehlt: {e}")
 
-    
         pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl)
         pred["TD2M"] = td2m
         if rain is not None:
             pred["RAIN_MM"] = rain
         if snow is not None:
-            pred["SNOW_CM"] = snow
+            pred["SNOW_CM"] = snow            # cm Neuschnee im 1-h-Fenster (wird von schnee_geojson.py aufsummiert)
         if tg is not None:
             pred["TG"] = tg
         save(pred, run, prev, step, a.out)

@@ -116,14 +116,6 @@ jobs:
             done
           done
 
-          # Schnee-Outlook (3 x 24 h): Schritte hinter HMAX nur für SNOW_CON/SNOW_GSP (12Z/18Z: 72 h)
-          SNOW_EXTRA=$(python tools/windows.py "$RUNID" | sed -n 's/^snow_extra://p')
-          for P in SNOW_CON SNOW_GSP; do
-            for h in $SNOW_EXTRA; do
-              echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
-            done
-          done
-
           # Druckflächen: Schritte 0..HMAX-1 (Level-Ordner in Pa)
           for P in T RELHUM; do
             mkdir -p "data/$P"
