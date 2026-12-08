@@ -40,7 +40,7 @@ from shapely.geometry.polygon import orient  # noqa: E402
 # Konturen, Zuschnitt und Schreiben wie beim gefrierenden Regen
 from gefrregen_geojson import _polygons, clip_features, fix_geom, field_to_features, load_clip, write_geojson  # noqa: E402
 
-TITLE = "Neuschnee"
+TITLE = "Schneefall"
 LEVELS = np.array([1.0, 5.0, 10.0, 20.0, 40.0, 10000.0])
 NAMES = ["1–5 cm", "5–10 cm", "10–20 cm", "20–40 cm", "≥ 40 cm"]
 COLORS = ["#b3e5fc", "#42a5f5", "#1a4fb4", "#7b1fa2", "#e91e63"]
