@@ -47,7 +47,7 @@ FIELDS = {
     "fr_land": "FR_LAND", "hsurf": "HSURF", "clat": "CLAT", "clon": "CLON",
     "tg": "T_G", "clct": "CLCT", "u10": "U_10M", "v10": "V_10M",
     "rain_gsp": "RAIN_GSP", "rain_con": "RAIN_CON", "snow_con": "SNOW_CON",
-    "snow_gsp": "SNOW_GSP",
+    "snow_gsp": "SNOW_GSP", "vmax10m": "VMAX_10M",
 }
 
 PL_LEVELS = (500, 600, 700, 850, 925, 1000)   # 500: LI, 600/700: RHmean, 700..1000: Suche nach max. theta-e (MU-Parcel)
@@ -201,7 +201,7 @@ def build_jobs(run, hmax):
     for key in ("t2m", "td2m", "ps", "cape", "cin", "tg"):
         for h in state_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
-    for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp"):
+    for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp", "vmax10m"):
         for h in prec_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
 

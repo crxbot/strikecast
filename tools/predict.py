@@ -324,12 +324,21 @@ def main():
         except FileNotFoundError as e:
             print(f"  ⚠️  Schnee fehlt: {e}")
 
+        # Maximale Böe im 1-h-Fenster in km/h (VMAX_10M in m/s, Schritt = Intervallende)
+        vmax = None
+        try:
+            vmax = read_2d(run, "vmax10", step) * 3.6
+        except FileNotFoundError as e:
+            print(f"  ⚠️  Böen fehlen: {e}")
+
         pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl)
         pred["TD2M"] = td2m
         if rain is not None:
             pred["RAIN_MM"] = rain
         if snow is not None:
             pred["SNOW_CM"] = snow            # cm Neuschnee im 1-h-Fenster (wird von schnee_geojson.py aufsummiert)
+        if vmax is not None:
+            pred["VMAX_KMH"] = vmax           # km/h, wird von windboen_geojson.py über das Fenster maximiert
         if tg is not None:
             pred["TG"] = tg
         save(pred, run, prev, step, a.out)

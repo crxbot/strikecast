@@ -18,9 +18,9 @@ TAG_RE = re.compile(r"^tag(\d+)$")
 FILENAME = "latest.geojson"
 
 # Anzeigenamen für Ordner, bei denen capitalize() nicht passt
-DISPLAY_NAMES = {"gefrregen": "Gefrierender Regen", "schnee": "Schneefall"}
+DISPLAY_NAMES = {"gefrregen": "Gefrierender Regen", "schnee": "Schneefall", "windboen": "Windböen"}
 # Je nach Typ steht im Kopf max_prob (Gewitter, Prozentstufen) oder has_risk (Gefr. Regen, eine Fläche)
-OPTIONAL_KEYS = ("max_prob", "has_risk", "max_cm")
+OPTIONAL_KEYS = ("max_prob", "has_risk", "max_cm", "max_kmh")
 
 
 def read_head(path):
