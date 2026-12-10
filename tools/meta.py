@@ -23,6 +23,15 @@ DISPLAY_NAMES = {"gefrregen": "Gefrierender Regen", "schnee": "Schneefall", "win
 OPTIONAL_KEYS = ("max_prob", "has_risk", "max_cm", "max_kmh")
 
 
+def display_name(folder):
+    """Anzeigename zum Ordner; windboen<km/h> (z. B. windboen65) -> 'Windböen ≥ 65 km/h'."""
+    f = folder.lower()
+    m = re.fullmatch(r"windboen(\d+)", f)
+    if m:
+        return f"Windböen ≥ {m.group(1)} km/h"
+    return DISPLAY_NAMES.get(f, folder.capitalize())
+
+
 def read_head(path):
     """Liest die GeoJSON-Datei und gibt nur den Kopf (ohne Features) zurück."""
     try:
@@ -67,7 +76,7 @@ def build_meta(out_dir, run, date):
     # type/name kommen vom Ordnernamen (z. B. "gewitter" -> type "gewitter", name "Gewitter")
     folder = os.path.basename(os.path.normpath(out_dir))
     return {
-        "name": DISPLAY_NAMES.get(folder.lower(), folder.capitalize()),
+        "name": display_name(folder),
         "type": folder.lower(),
         "run": run,
         "date": date,

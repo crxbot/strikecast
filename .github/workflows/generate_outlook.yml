@@ -192,7 +192,7 @@ jobs:
         run: python scripts/schnee_geojson.py --out schnee
 
       - name: GeoJSON Windböen erzeugen
-        run: python scripts/windboen_geojson.py --out windboen
+        run: python scripts/windboen_geojson.py --out windboen   # -> windboen50/, windboen65/, windboen90/, windboen105/
 
       - name: Upload GeoJSON artifact
         uses: actions/upload-artifact@v7
@@ -222,7 +222,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: strikecast-windboen
-          path: windboen/
+          path: windboen*/
           retention-days: 1
           if-no-files-found: error
 
@@ -267,12 +267,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: strikecast-windboen
-          path: windboen
+          path: .
 
       # Jeder Lauf (00/06/12/18Z) erzeugt alle Tage neu -> kein Merge mit dem R2-Stand nötig
       - name: Metadata
         run: |
-          for TYPE in gewitter gefrregen schnee windboen; do
+          for TYPE in gewitter gefrregen schnee $(ls -d windboen*/ | tr -d /); do
             echo "== $TYPE (Lauf ${DATE}${RUN}Z)"
             python3 tools/meta.py "$TYPE" "$RUN" "$DATE"
           done
@@ -310,9 +310,12 @@ jobs:
 
       - name: Upload Windböen to R2
         run: |
-          aws s3 sync ./windboen/ "s3://$BUCKET/strikecast/windboen/" \
-            --endpoint-url "$R2_ENDPOINT" \
-            --exclude "metadata.json" --delete
+          # je Schwelle ein eigener Typ: windboen50, windboen65, windboen90, windboen105
+          for TYPE in $(ls -d windboen*/ | tr -d /); do
+            aws s3 sync "./$TYPE/" "s3://$BUCKET/strikecast/$TYPE/" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --exclude "metadata.json" --delete
 
-          aws s3 cp ./windboen/metadata.json "s3://$BUCKET/strikecast/windboen/metadata.json" \
-            --endpoint-url "$R2_ENDPOINT"
+            aws s3 cp "./$TYPE/metadata.json" "s3://$BUCKET/strikecast/$TYPE/metadata.json" \
+              --endpoint-url "$R2_ENDPOINT"
+          done
