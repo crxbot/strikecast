@@ -47,7 +47,7 @@ from gefrregen_geojson import (_polygons, clip_features, field_to_features, fix_
 
 TITLE = "Windböen"
 THRESHOLDS = [50, 65, 90, 105]              # km/h
-RADII_KM = [40.0, 40.0, 50.0, 75.0]         # je Schwelle
+RADII_KM = [20.0, 20.0, 20.0, 30.0]         # je Schwelle
 PROB_LEVELS = np.array([5.0, 15.0, 30.0, 50.0, 100.0])
 PROB_NAMES = ["5–15 %", "15–30 %", "30–50 %", "≥ 50 %"]
 PROB_COLORS = ["#ffee58", "#ffa726", "#ef5350", "#8e24aa"]

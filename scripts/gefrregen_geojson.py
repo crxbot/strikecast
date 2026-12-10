@@ -16,8 +16,8 @@ Modus prob:
        p_ev   = p_rain * p_cold
   2. Zeitliche Unschärfe: p_ev einer Stunde = Maximum über alle Stunden im Abstand <= --time-tol h.
   3. Fenster (Tag): Maximum über alle Stunden des Fensters ("irgendwann im Fenster").
-  4. Nachbarschaft: Mittelwert von p_ev über einen Kreis mit --radius-km (am Rand normiert),
-     danach leichte Gauß-Glättung (--sigma-km) und feine Hochinterpolation (--upsample).
+  4. Nachbarschaft: Mittelwert von p_ev über einen Kreis mit --radius-km (am Rand normiert); ein Treffer
+     irgendwo im Kreis zählt mindestens mit --peak (Maximum im Umkreis); danach leichte Gauß-Glättung (--sigma-km) und feine Hochinterpolation (--upsample).
   5. Konturen bei PROB_LEVELS (Prozent) -> gefüllte Flächen (Polygon/MultiPolygon, Löcher korrekt).
   Das Ergebnis ist ein "Modell-Signal" in Prozent, keine kalibrierte Wahrscheinlichkeit.
 
@@ -63,7 +63,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from contourpy import FillType, contour_generator
-from scipy.ndimage import convolve, distance_transform_edt, gaussian_filter, zoom
+from scipy.ndimage import convolve, distance_transform_edt, gaussian_filter, maximum_filter, zoom
 from scipy.special import expit
 from shapely import contains_xy, make_valid
 from shapely.errors import GEOSException
@@ -131,16 +131,24 @@ def circular_kernel(radius_km, dlat_km, dlon_km):
     return k / k.sum()
 
 
-def prob_field(p_event, lat, lon, radius_km, sigma_km=10.0, upsample=4):
+def prob_field(p_event, lat, lon, radius_km, sigma_km=10.0, upsample=4, peak=0.0, order=3):
     """p_event (0..1) -> Nachbarschaftswahrscheinlichkeit in Prozent.
+    peak (0..1): Ein Treffer irgendwo im Kreis zählt mindestens mit diesem Wert (Maximum im Umkreis,
+                 skaliert mit peak). 0 = reiner Kreis-Mittelwert (Flächenanteil, bisheriges Verhalten).
+    order: Spline-Ordnung beim Hochskalieren (3 = kubisch, 1 = linear ohne Überschwinger).
     Gibt (Feld grob, Feld fein, lat_fein, lon_fein) zurück."""
     dlat_km = abs(float(lat[1] - lat[0])) * 111.0
     dlon_km = abs(float(lon[1] - lon[0])) * 111.0 * np.cos(np.radians(float(np.mean(lat))))
 
     kern = circular_kernel(radius_km, dlat_km, dlon_km)
-    num = convolve(p_event.astype(np.float64), kern, mode="constant", cval=0.0)
-    den = convolve(np.ones_like(p_event, dtype=np.float64), kern, mode="constant", cval=0.0)
+    pe = p_event.astype(np.float64)
+    num = convolve(pe, kern, mode="constant", cval=0.0)
+    den = convolve(np.ones_like(pe), kern, mode="constant", cval=0.0)
     nep = num / np.maximum(den, 1e-12)                       # am Gitterrand normiert
+
+    if peak and peak > 0:                                    # einzelne Spitzen bleiben sichtbar
+        pm = maximum_filter(pe, footprint=kern > 0, mode="constant", cval=0.0)
+        nep = np.maximum(nep, float(peak) * pm)
 
     if sigma_km and sigma_km > 0:
         nep = gaussian_filter(nep, sigma=(sigma_km / dlat_km, sigma_km / dlon_km), mode="nearest")
@@ -149,7 +157,7 @@ def prob_field(p_event, lat, lon, radius_km, sigma_km=10.0, upsample=4):
     if upsample <= 1:
         return coarse, coarse, lat, lon
 
-    fine = np.clip(zoom(coarse, upsample, order=3, mode="nearest"), 0.0, 100.0)
+    fine = np.clip(zoom(coarse, upsample, order=order, mode="nearest"), 0.0, 100.0)
     lat_f = np.linspace(lat[0], lat[-1], fine.shape[0])
     lon_f = np.linspace(lon[0], lon[-1], fine.shape[1])
     return coarse, fine, lat_f, lon_f
@@ -392,8 +400,11 @@ def main():
                     help="[prob] zeitliche Unschärfe in Stunden (Ereignis zählt auch ±Wert h früher/später; 0 = aus)")
     ap.add_argument("--soft-width", type=float, default=0.7,
                     help="[prob] Breite der weichen Temperaturschwelle in °C (kleiner = härter)")
-    ap.add_argument("--sigma-km", type=float, default=10.0,
+    ap.add_argument("--sigma-km", type=float, default=5.0,
                     help="[prob] Gauß-Glättung des Wahrscheinlichkeitsfeldes in km (0 = aus)")
+    ap.add_argument("--peak", type=float, default=0.3,
+                    help="[prob] Mindestwert (0..1) für einen Treffer irgendwo im Radius, damit einzelne "
+                         "Ereignisse nicht im Mittelwert untergehen (0 = reiner Mittelwert, bisheriges Verhalten)")
     ap.add_argument("--upsample", type=int, default=4,
                     help="Verfeinerung des Gitters für runde Konturen (1 = aus, 4-6 empfohlen)")
     ap.add_argument("--temp", type=float, default=-0.1,
@@ -477,7 +488,8 @@ def main():
             # Fenster: Maximum über alle Stunden ("irgendwann im Fenster")
             p_event = np.maximum.reduce([p_smooth[i] for i in idx])
             # grob für has_risk/max_prob, fein für runde Konturen
-            p, p_fine, lat_f, lon_f = prob_field(p_event, lat, lon, radius, a.sigma_km, a.upsample)
+            p, p_fine, lat_f, lon_f = prob_field(p_event, lat, lon, radius, a.sigma_km, a.upsample,
+                                                 peak=a.peak, order=1)
         else:
             # Gefrierender Regen (hart): Regen bei T2m oder Oberfläche < Schwelle
             ice = np.zeros_like(items[idx[0]][3], dtype=bool)
