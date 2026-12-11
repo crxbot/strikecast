@@ -36,6 +36,7 @@ from shapely.ops import unary_union
 
 VAR_TYPE = "gewitter"
 LUT_PATH = "data/lut/lightning_lut.nc"
+BLOCK_HOURS = 3     # Blocklänge für --combine block (Annahme, nicht kalibriert)
 
 LEVELS = np.arange(0, 105, 5)          # Grenzen 0,5,...,100 -> 20 Klassen
 _COLORS = ["#ffffff", "#d9f0d3", "#a6dba0", "#5aae61", "#1b7837", "#f7f700",
@@ -246,12 +247,16 @@ def write_days(outdir, windows, run_str, compact=False, filename="latest.geojson
 # -------------------------------------------------------
 # 24-h-Aggregation
 # -------------------------------------------------------
-def combine(probs, method):
-    """probs: Liste 2D-Arrays in % für aufeinanderfolgende Fenster -> 24-h-Wahrscheinlichkeit."""
+def combine(probs, method, block=BLOCK_HOURS):
+    """probs: Liste zeitlich sortierter 1-h-Felder in % -> Wahrscheinlichkeit für das Tagesfenster."""
     stack = np.stack(probs, axis=0) / 100.0
     if method == "max":
         out = stack.max(axis=0)
-    else:  # union: mindestens ein Gewitter in einem der Fenster (Unabhängigkeit angenommen)
+    else:
+        if method == "block":   # Maximum je Block, dann Union der Blöcke
+            stack = np.stack([stack[i:i + block].max(axis=0)
+                              for i in range(0, len(stack), block)])
+        # union: mindestens ein Gewitter in einem der Fenster (Unabhängigkeit angenommen)
         out = 1.0 - np.prod(1.0 - stack, axis=0)
     return np.clip(out * 100.0, 0.0, 100.0)
 
@@ -263,8 +268,9 @@ def main():
     ap.add_argument("--lut", default=LUT_PATH)
     ap.add_argument("--smooth-km", type=float, default=40.0, help="0 = keine Glättung")
     ap.add_argument("--mode", choices=["24h", "1h", "both"], default="24h")
-    ap.add_argument("--combine", choices=["union", "max"], default="union",
-                    help="union: 1-Π(1-p) über die 1-h-Fenster (Standard); max: Maximum der Fenster")
+    ap.add_argument("--combine", choices=["block", "union", "max"], default="block",
+                    help="block: Maximum je 3 h, dann Union (Standard); union: 1-Π(1-p) über alle Stunden; "
+                         "max: Maximum der Stunden")
     ap.add_argument("--partial", action="store_true", help="auch unvollständige Tagesfenster ausgeben (sonst Abbruch)")
     ap.add_argument("--min-level", type=float, default=5.0,
                     help="Klassen unterhalb dieser Untergrenze [%%] werden weggelassen (Standard 5 -> 0–5 %% entfällt)")
