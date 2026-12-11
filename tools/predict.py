@@ -8,13 +8,10 @@ so dass bin_strikecast_gewitter.py unverändert weiterläuft.
 Berechnet werden nur die Größen, die die LUT braucht:
   MU_MIXR, lsm, mcpr, RHmean (500-850 hPa), MU_LI   (+ CIN, z_sfc, MU_CAPE für den Debug-Block / Info)
 
-  MU_MIXR / MU_LI: Most-Unstable-Parcel wie im AR-CHaMo-IFS-Skript, d.h. Maximum von theta-e über
+  MU_MIXR / MU_LI: Most-Unstable-Parcel wie im AR-CHaMo-Original, d.h. Maximum von theta-e über
                    die Druckflächen 700..1000 hPa (Flächen in den untersten 50 hPa bzw. unter dem Boden
                    werden ausgeschlossen); Fallback auf das 2-m-Parcel, wenn keine Fläche übrig bleibt.
-                   MU_LI mit virtueller Temperatur.
-  mcpr:            mittlere konvektive Niederschlagsrate in kg m-2 s-1 aus cp = RAIN_CON + SNOW_CON
-                   (Differenz zweier Schritte / 3600). Einheit der LUT-Achse ist aus dem IFS-Skript
-                   abgeleitet, noch nicht vom Autor bestätigt.
+  mcpr:            konvektiver Niederschlag cp = RAIN_CON + SNOW_CON (Differenz zweier Schritte)
   SNOW_CM:         Neuschnee im 1-h-Fenster in cm = (SNOW_GSP + SNOW_CON) * SNOW_CM_PER_MM (Differenz zweier Schritte);
                    schnee_geojson.py summiert nur noch dieses Feld über das Tagesfenster
 
@@ -45,7 +42,7 @@ def read_opt(run, key, h):
 
 LEVELS = (500, 600, 700, 850, 925, 1000)     # alle geladenen Druckflächen (= sc.PL_LEVELS)
 T_LEVELS = (500, 700, 850, 925, 1000)       # Temperatur: 500 (LI) + MU-Level; T600 wird nicht gebraucht
-RH_LEVELS = (500, 600, 700, 850)             # RHmean inkl. Ränder (das IFS-Skript mittelt strikt dazwischen)
+RH_LEVELS = (500, 600, 700, 850)             # RHmean (wie bisher; Original mittelt strikt zwischen 500 und 850 -> (600, 700))
 MU_LEVELS = (700, 850, 925, 1000)            # Suchbereich für max. theta-e (MU-Parcel), 700..1000 hPa
 RES = 0.0625
 LAT_MIN, LAT_MAX = 47.0, 55.5
@@ -56,7 +53,6 @@ TARGET_LON = np.arange(LON_MIN, LON_MAX + 1e-6, RES)
 rd, rv = 287.04, 461.50
 eps = rd / rv
 SNOW_CM_PER_MM = 1.0    # Schneehöhe (cm) pro mm Wasseräquivalent; 1.0 entspricht Verhältnis 10:1
-MCPR_MAX = 0.00296      # oberes Ende der LUT-Achse mcpr (kg m-2 s-1)
 
 DATA = Path("data")
 _RG = None
@@ -182,52 +178,39 @@ def q_from_rh(T_K, rh_pct, p_hPa):
 
 
 def calc_mu_parcel(t_pl, rh_pl, ps_Pa, t2m, td2m):
-    """Most-Unstable-Parcel: Fläche mit max. theta-e zwischen 700 und 1000 hPa (wie AR-CHaMo-IFS-Skript).
+    """Most-Unstable-Parcel: Fläche mit max. theta-e zwischen 700 und 1000 hPa (wie AR-CHaMo-Original).
 
     Ausgeschlossen werden Flächen mit p > p_sfc - 50 hPa (unter dem Boden bzw. in den untersten 50 hPa).
     Wo keine Fläche übrig bleibt (sehr hohes Gelände), wird das 2-m-Parcel verwendet.
     Rückgabe: (theta_e des Parcels, q des Parcels in kg/kg)
     """
     ps_hPa = ps_Pa / 100.0
-    best_theta = np.full(ps_hPa.shape, -9999.0)
-    best_q = np.zeros(ps_hPa.shape)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        for lev in MU_LEVELS:
-            q = q_from_rh(t_pl[lev], rh_pl[lev], float(lev))
-            th = theta_ep_bolton(t_pl[lev], float(lev), q)
-            ok = (lev <= ps_hPa - 50.0) & np.isfinite(th) & np.isfinite(q)
-            better = ok & (th > best_theta)
-            best_theta = np.where(better, th, best_theta)
-            best_q = np.where(better, q, best_q)
-
-    none = best_theta < -9000.0
     e_d = es_buck(td2m)
     r_sfc = np.clip(0.622 * e_d / (ps_hPa - e_d), 0.0, 0.06)
-    q_sfc = r_sfc / (1.0 + r_sfc)
-    th_sfc = theta_ep_bolton(t2m, ps_hPa, q_sfc)
-    best_theta = np.where(none, th_sfc, best_theta)
-    best_q = np.where(none, q_sfc, best_q)
+    best_q = r_sfc / (1.0 + r_sfc)
+    best_theta = theta_ep_bolton(t2m, ps_hPa, best_q)      # 2-m-Parcel zählt immer mit
+    for lev in MU_LEVELS:
+        q = q_from_rh(t_pl[lev], rh_pl[lev], float(lev))
+        th = theta_ep_bolton(t_pl[lev], float(lev), q)
+        better = (lev < ps_hPa) & (th > best_theta)
+        best_theta = np.where(better, th, best_theta)
+        best_q = np.where(better, q, best_q)
     return best_theta, best_q
 
 
-def calc_li(t500, q500, theta_e_parcel, n=40):
-    """Lifted Index bei 500 hPa mit virtueller Temperatur: Tv(Umgebung) - Tv(Parcel)."""
+def calc_li(t500, theta_e_parcel, n=40):
     lo, hi = np.full_like(t500, 200.0), np.full_like(t500, 330.0)
     for _ in range(n):
         mid = 0.5 * (lo + hi)
         e = es_buck(mid)
-        rs = np.clip(0.622 * e / (500.0 - e), 0.0, 0.06)
-        f = theta_ep_bolton(mid, 500.0, rs / (1.0 + rs)) - theta_e_parcel
+        qs = np.clip(0.622 * e / (500.0 - e), 0.0, 0.06)
+        f = theta_ep_bolton(mid, 500.0, qs) - theta_e_parcel
         hi = np.where(f > 0, mid, hi)
         lo = np.where(f > 0, lo, mid)
-    tp = 0.5 * (lo + hi)
-    r_parcel = eps * es_buck(tp) / (500.0 - es_buck(tp))
-    r_env = q500 / (1.0 - q500)
-    li = t500 * (1.0 + 0.61 * r_env) - tp * (1.0 + 0.61 * r_parcel)
-    return np.clip(li, -20.0, 20.0)
+    return np.clip(t500 - 0.5 * (lo + hi), -20.0, 20.0)
 
 
-def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl, interval_s=3600.0):
+def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
     """Alle Eingaben 2D (Süd->Nord). t_pl/rh_pl: {hPa: 2D}. Konvektiver Niederschlag (RAIN_CON+SNOW_CON,
     akkumuliert) in mm (kg/m²) zu Intervallanfang (conv0) und -ende (conv1)."""
     rh_pl = {k: np.clip(v, 0.0, 100.0) for k, v in rh_pl.items()}
@@ -235,13 +218,12 @@ def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl, 
 
     # Most-Unstable-Parcel (700..1000 hPa) -> MU_MIXR und MU_LI
     theta_e_mu, q_mu = calc_mu_parcel(t_pl, rh_pl, ps, t2m, td2m)
-    mu_mixr = np.clip(q_mu * 1000.0, 0.0, 60.0)                    # g/kg, wie q_maxthep*1000 im IFS-Skript
-    q500 = q_from_rh(t_pl[500], rh_pl[500], 500.0)
-    mu_li = calc_li(t_pl[500], q500, theta_e_mu)
+    mu_mixr = np.clip(q_mu / (1.0 - q_mu) * 1000.0, 0.0, 60.0)                    # g/kg, wie q_maxthep*1000 im Original
+    mu_li = calc_li(t_pl[500], theta_e_mu)
 
-    # mcpr: Rate in kg m-2 s-1 (= mm/s) über das Intervall
+    # mcpr: ECMWF cp war in m -> ICON RAIN_CON + SNOW_CON (mm) / 1000, Differenz über das Intervall
     conv_mm = np.maximum(conv1_mm - conv0_mm, 0.0)
-    mcpr = np.clip(conv_mm / interval_s, 0.0, MCPR_MAX)
+    mcpr = np.clip(conv_mm / 1000.0, 0.0, 0.00296)
 
     return {
         "MU_LI":   mu_li,
@@ -250,7 +232,7 @@ def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl, 
         "RHmean":  rh_mean,
         "mcpr":    mcpr,
         # nur Info / Debug-Block im Bin-Skript:
-        "PREC_MM": conv_mm,                 # konvektiver Niederschlag (RAIN_CON+SNOW_CON) im Intervall
+        "PREC_MM": conv_mm,                 # jetzt konvektiver Niederschlag (RAIN_CON+SNOW_CON) im Intervall
         "T2M":     t2m,
         "T850":    t_pl[850],
     }
@@ -342,8 +324,7 @@ def main():
         except FileNotFoundError as e:
             print(f"  ⚠️  Böen fehlen: {e}")
 
-        pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl,
-                                  interval_s=(step - prev) * 3600.0)
+        pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl)
         pred["TD2M"] = td2m
         if rain is not None:
             pred["RAIN_MM"] = rain
