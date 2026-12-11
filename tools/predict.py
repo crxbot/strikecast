@@ -185,23 +185,16 @@ def calc_mu_parcel(t_pl, rh_pl, ps_Pa, t2m, td2m):
     Rückgabe: (theta_e des Parcels, q des Parcels in kg/kg)
     """
     ps_hPa = ps_Pa / 100.0
-    best_theta = np.full(ps_hPa.shape, -9999.0)
-    best_q = np.zeros(ps_hPa.shape)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        for lev in MU_LEVELS:
-            q = q_from_rh(t_pl[lev], rh_pl[lev], float(lev))
-            th = theta_ep_bolton(t_pl[lev], float(lev), q)
-            ok = (lev <= ps_hPa - 50.0) & np.isfinite(th) & np.isfinite(q)
-            better = ok & (th > best_theta)
-            best_theta = np.where(better, th, best_theta)
-            best_q = np.where(better, q, best_q)
-
-    none = best_theta < -9000.0
     e_d = es_buck(td2m)
-    q_sfc = np.clip(0.622 * e_d / (ps_hPa - e_d), 0.0, 0.06)
-    th_sfc = theta_ep_bolton(t2m, ps_hPa, q_sfc)
-    best_theta = np.where(none, th_sfc, best_theta)
-    best_q = np.where(none, q_sfc, best_q)
+    r_sfc = np.clip(0.622 * e_d / (ps_hPa - e_d), 0.0, 0.06)
+    best_q = r_sfc / (1.0 + r_sfc)
+    best_theta = theta_ep_bolton(t2m, ps_hPa, best_q)      # 2-m-Parcel zählt immer mit
+    for lev in MU_LEVELS:
+        q = q_from_rh(t_pl[lev], rh_pl[lev], float(lev))
+        th = theta_ep_bolton(t_pl[lev], float(lev), q)
+        better = (lev < ps_hPa) & (th > best_theta)
+        best_theta = np.where(better, th, best_theta)
+        best_q = np.where(better, q, best_q)
     return best_theta, best_q
 
 
@@ -225,7 +218,7 @@ def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
 
     # Most-Unstable-Parcel (700..1000 hPa) -> MU_MIXR und MU_LI
     theta_e_mu, q_mu = calc_mu_parcel(t_pl, rh_pl, ps, t2m, td2m)
-    mu_mixr = np.clip(q_mu * 1000.0, 0.0, 60.0)                    # g/kg, wie q_maxthep*1000 im Original
+    mu_mixr = np.clip(q_mu / (1.0 - q_mu) * 1000.0, 0.0, 60.0)                    # g/kg, wie q_maxthep*1000 im Original
     mu_li = calc_li(t_pl[500], theta_e_mu)
 
     # mcpr: ECMWF cp war in m -> ICON RAIN_CON + SNOW_CON (mm) / 1000, Differenz über das Intervall
