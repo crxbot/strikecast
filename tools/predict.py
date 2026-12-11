@@ -42,7 +42,7 @@ def read_opt(run, key, h):
 
 LEVELS = (500, 600, 700, 850, 925, 1000)     # alle geladenen Druckflächen (= sc.PL_LEVELS)
 T_LEVELS = (500, 700, 850, 925, 1000)       # Temperatur: 500 (LI) + MU-Level; T600 wird nicht gebraucht
-RH_LEVELS = (500, 600, 700, 850)             # RHmean (wie bisher; Original mittelt strikt zwischen 500 und 850 -> (600, 700))
+RH_LEVELS = (600, 700)             # RHmean (wie bisher; Original mittelt strikt zwischen 500 und 850 -> (600, 700))
 MU_LEVELS = (700, 850, 925, 1000)            # Suchbereich für max. theta-e (MU-Parcel), 700..1000 hPa
 RES = 0.0625
 LAT_MIN, LAT_MAX = 47.0, 55.5
@@ -198,7 +198,9 @@ def calc_mu_parcel(t_pl, rh_pl, ps_Pa, t2m, td2m):
     return best_theta, best_q
 
 
-def calc_li(t500, theta_e_parcel, n=40):
+def calc_li(t500, q500, theta_e_parcel, n=40):
+    """Lifted Index mit Virtualtemperatur-Korrektur.
+    t500: Umgebungstemperatur 500 hPa [K], q500: spezifische Feuchte 500 hPa [kg/kg]."""
     lo, hi = np.full_like(t500, 200.0), np.full_like(t500, 330.0)
     for _ in range(n):
         mid = 0.5 * (lo + hi)
@@ -207,7 +209,11 @@ def calc_li(t500, theta_e_parcel, n=40):
         f = theta_ep_bolton(mid, 500.0, qs) - theta_e_parcel
         hi = np.where(f > 0, mid, hi)
         lo = np.where(f > 0, lo, mid)
-    return np.clip(t500 - 0.5 * (lo + hi), -20.0, 20.0)
+
+    tp = 0.5 * (lo + hi)                                   # Parcel-Temperatur bei 500 hPa
+    rp = eps * es_buck(tp) / (500.0 - es_buck(tp))         # Mischungsverhältnis des gesättigten Parcels
+    r_env = q500 / (1.0 - q500)                            # Mischungsverhältnis der Umgebung
+    return np.clip(t500 * (1 + 0.61 * r_env) - tp * (1 + 0.61 * rp), -20.0, 20.0)
 
 
 def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
@@ -218,9 +224,10 @@ def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
 
     # Most-Unstable-Parcel (700..1000 hPa) -> MU_MIXR und MU_LI
     theta_e_mu, q_mu = calc_mu_parcel(t_pl, rh_pl, ps, t2m, td2m)
-    mu_mixr = np.clip(q_mu / (1.0 - q_mu) * 1000.0, 0.0, 60.0)                    # g/kg, wie q_maxthep*1000 im Original
-    mu_li = calc_li(t_pl[500], theta_e_mu)
-
+    mu_mixr = np.clip(q_mu * 1000.0, 0.0, 60.0)
+    q500 = q_from_rh(t_pl[500], rh_pl[500], 500.0)          # NEU
+    mu_li = calc_li(t_pl[500], q500, theta_e_mu)            # vorher: calc_li(t_pl[500], theta_e_mu)
+  
     # mcpr: ECMWF cp war in m -> ICON RAIN_CON + SNOW_CON (mm) / 1000, Differenz über das Intervall
     conv_mm = np.maximum(conv1_mm - conv0_mm, 0.0)
     mcpr = np.clip(conv_mm / 1000.0, 0.0, 0.00296)
