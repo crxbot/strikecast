@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from contourpy import FillType, contour_generator
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import convolve
 from shapely import contains_xy, make_valid
 from shapely.geometry import MultiPolygon, Polygon, mapping, shape
 from shapely.geometry.polygon import orient
@@ -84,15 +84,24 @@ def compute_probability(ds2d, lut, interval_hours=1):
     return np.clip((1.0 - np.power(1.0 - prob, ih)) * 100.0, 0.0, 100.0)
 
 
-def smooth(prob, lat, lon, smooth_km):
-    """Gauß-Glättung in km (Längengrad mit cos(lat) korrigiert)."""
-    if smooth_km <= 0:
+A_REF_KM2 = (0.25 * 111.195) ** 2 * np.cos(np.radians(45.0))   # 0,25°-Zelle bei 45°N ≈ 546 km² -> k(40 km) = 9,2
+
+
+def radius_prob(prob, lat, lon, radius_km, ref_km2=A_REF_KM2):
+    """Wahrscheinlichkeit für >=1 Gewitter im Umkreis radius_km (in %), konsistent zu 1-(1-p)**9.2.
+    prob: LUT-Wahrscheinlichkeit in % (Skala einer ~0,25°-Zelle)."""
+    if radius_km <= 0:
         return prob
-    dlat = abs(float(lat[1] - lat[0]))
-    dlon = abs(float(lon[1] - lon[0]))
-    coslat = np.cos(np.radians(float(np.mean(lat))))
-    sig = (smooth_km / (111.0 * dlat), smooth_km / (111.0 * coslat * dlon))
-    return np.clip(gaussian_filter(prob, sigma=sig, mode="nearest"), 0.0, 100.0)
+    dy = abs(float(lat[1] - lat[0])) * 111.195
+    dx = abs(float(lon[1] - lon[0])) * 111.195 * np.cos(np.radians(float(np.mean(lat))))
+    ry, rx = int(np.ceil(radius_km / dy)), int(np.ceil(radius_km / dx))
+    yy, xx = np.mgrid[-ry:ry + 1, -rx:rx + 1]
+    disk = (((yy * dy) ** 2 + (xx * dx) ** 2) <= radius_km ** 2).astype(float)
+    disk /= disk.sum()                                   # Mittelwert statt Summe
+    k = np.pi * radius_km ** 2 / ref_km2                 # äquivalente Zahl unabhängiger Zellen (9,2 bei 40 km)
+    logq = np.log1p(-np.clip(prob / 100.0, 0.0, 1.0 - 1e-6))
+    m = convolve(logq, disk, mode="nearest")
+    return np.clip((1.0 - np.exp(k * m)) * 100.0, 0.0, 100.0)
 
 
 # -------------------------------------------------------
@@ -266,7 +275,8 @@ def main():
     ap.add_argument("--pred", default="data/output")
     ap.add_argument("--out", default="gewitter", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, ...)")
     ap.add_argument("--lut", default=LUT_PATH)
-    ap.add_argument("--smooth-km", type=float, default=40.0, help="0 = keine Glättung")
+    ap.add_argument("--radius-km", type=float, default=40.0,
+                    help="Umkreis [km]: Wahrscheinlichkeit für ≥1 Gewitter im Radius (0 = aus)")
     ap.add_argument("--mode", choices=["24h", "1h", "both"], default="24h")
     ap.add_argument("--combine", choices=["block", "union", "max"], default="block",
                     help="block: Maximum je 3 h, dann Union (Standard); union: 1-Π(1-p) über alle Stunden; "
@@ -324,7 +334,7 @@ def main():
     # --- 1-h-Fenster ---
     if a.mode in ("1h", "both"):
         for t0, t1, interval, prob in items:
-            add_window(smooth(prob, lat, lon, a.smooth_km), t0, t1, interval)
+            add_window(radius_prob(prob, lat, lon, a.radius_km), t0, t1, interval)
 
     # --- Tagesfenster (Plan je Lauf, siehe tools/windows.py) ---
     if a.mode in ("24h", "both"):
@@ -335,7 +345,7 @@ def main():
             if not g or (hours < need and not a.partial):
                 raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): nur {hours} von {need} h vorhanden "
                                  f"(--partial zum Erzwingen)")
-            p = smooth(combine([x[3] for x in g], a.combine), lat, lon, a.smooth_km)
+            p = radius_prob(combine([x[3] for x in g], a.combine), lat, lon, a.radius_km)
             add_window(p, g[0][0], g[-1][1], hours)
 
     if not windows:
