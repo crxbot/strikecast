@@ -2,13 +2,19 @@
 """
 gewitter_geojson.py  –  Gewitterwahrscheinlichkeit als GeoJSON (Stufen 0, 5, 10, ... 100 %)
 
-Liest data/output/predictors_*.nc (von predict_strikecast_icon.py), wertet die LUT aus
+Liest data/output/predictors_*.nc (von predict_strikecast_icon.py), berechnet die Wahrscheinlichkeit
+mit dem XGBoost-Modell aus dem Repo lightning_modelling (<models-dir>/xgb.pkl)
 und schreibt pro Tag/Fenster eine Datei in den Ordner gewitter/ (Standard).
+
+Das Modell erwartet fünf Eingaben in den Einheiten seines Trainings (ERA5): Feuchte als Anteil 0-1
+(die predictors-Dateien haben Prozent -> wird hier durch 100 geteilt), cp in m/h.
+Eingaben werden mit dem Scaler des Repos normalisiert (Werte unten aus data/scaler/scaler_full.pkl).
+Zum Laden der Pickle-Datei: xgboost==3.1.1 und scikit-learn==1.7.0 (wie im Repo gepinnt).
 
 Pro Fenster und 5-%-Klasse entsteht ein Feature (Polygon/MultiPolygon, Löcher korrekt)
 mit den Properties: prob_min, prob_max, label, color, fill.
 Jeder Tag/jedes Fenster wird eine eigene Datei: <out>/tag1/latest.geojson, <out>/tag2/latest.geojson, ...
-Die Gültigkeit (valid_from/valid_to, UTC), run, window_hours und max_prob stehen einmal im Kopf der Datei,
+Die Gültigkeit (valid_from/valid_to, UTC), run, model, window_hours und max_prob stehen einmal im Kopf der Datei,
 nie in den einzelnen Polygonen.
 
 Die Polygone werden auf den Umriss aus --clip (Standard json/deutschland.json) geschnitten;
@@ -18,6 +24,7 @@ import argparse
 import glob
 import json
 import os
+import pickle
 import sys
 from pathlib import Path
 
@@ -35,7 +42,8 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 VAR_TYPE = "gewitter"
-LUT_PATH = "data/lut/lightning_lut.nc"
+MODEL_NAME = "xgb"
+MODELS_PATH = "tools/"           # xgb.pkl
 BLOCK_HOURS = 3     # Blocklänge für --combine block (Annahme, nicht kalibriert)
 
 LEVELS = np.arange(0, 105, 5)          # Grenzen 0,5,...,100 -> 20 Klassen
@@ -56,25 +64,58 @@ COLORS = class_colors(len(LEVELS) - 1)
 
 
 # -------------------------------------------------------
-# Wahrscheinlichkeit aus LUT
+# Eingaben für das XGBoost-Modell
 # -------------------------------------------------------
-def compute_probability(ds2d, lut, interval_hours=1):
-    def clipped(name, lut_name=None):
-        l = lut[lut_name or name]
-        return np.clip(ds2d[name].values, float(l.min()), float(l.max()))
+# Kanalreihenfolge wie im Training: MU_LI, MU_MIXR, RH_500850, cp, lsm
+ML_ORDER = ("MU_LI", "MU_MIXR", "RHmean", "mcpr", "lsm")
+# Mittelwert / Standardabweichung des Trainings (aus data/scaler/scaler_full.pkl, StandardScaler)
+ML_MEAN = np.array([3.085722, 5.7506557, 0.49396226, 4.3215674e-05, 0.51825356], dtype=np.float32)
+ML_SCALE = np.array([3.8816628, 4.086744, 0.21837673, 0.00019622735, 0.48005262], dtype=np.float32)
+# Begrenzung der Eingaben vor der Normalisierung, in den Einheiten der predictors-Dateien
+# (Feuchte hier noch in %). Grobe Grenzen nach den Beispieldaten des Repos, bei Bedarf anpassen.
+ML_CLIP = {
+    "MU_LI":   (-15.0, 15.0),     # K
+    "MU_MIXR": (0.0, 25.0),       # g/kg
+    "RHmean":  (0.0, 100.0),      # %
+    "mcpr":    (0.0, 0.0105),     # m pro Stunde
+    "lsm":     (0.0, 1.0),
+}
 
-    mu_mixr, lsm, mcpr = clipped("MU_MIXR"), clipped("lsm"), clipped("mcpr")
-    rhmean, mu_li = clipped("RHmean", "meanRH_500-850"), clipped("MU_LI")
 
-    prob = lut["prob_lightning_lt1h"].interp(
-        MU_MIXR=("points", mu_mixr.flatten()),
-        lsm=("points", lsm.flatten()),
-        mcpr=("points", mcpr.flatten()),
-        **{"meanRH_500-850": ("points", rhmean.flatten())},
-        MU_LI=("points", mu_li.flatten()),
-        method="linear",
-    )
-    prob = np.clip(np.nan_to_num(prob.values.reshape(mu_li.shape), nan=0.0), 0.0, 1.0)
+def ml_features(ds2d):
+    """predictors (2D) -> normalisierte Eingabe der Form (lat, lon, 5)."""
+    cols = []
+    for name in ML_ORDER:
+        lo, hi = ML_CLIP[name]
+        v = np.clip(ds2d[name].values.astype(np.float64), lo, hi)
+        if name == "RHmean":
+            v = v / 100.0                      # Prozent (predictors-Dateien) -> Anteil 0-1 (Training)
+        cols.append(v)
+    X = np.stack(cols, axis=-1).astype(np.float32)
+    return (X - ML_MEAN) / ML_SCALE
+
+
+def make_predictor(models_dir):
+    """Lädt xgb.pkl und liefert eine Funktion  ds2d -> prob (0..1)  pro Zelle und Stunde."""
+    path = Path(models_dir) / "xgb.pkl"
+    if not path.exists():
+        raise SystemExit(f"{path} nicht gefunden (--models-dir)")
+    with open(path, "rb") as fh:
+        model = pickle.load(fh)
+
+    def predict(ds2d):
+        X = ml_features(ds2d)
+        p = model.predict_proba(X.reshape(-1, X.shape[-1]))[:, 1]
+        return np.clip(np.nan_to_num(p.reshape(X.shape[:-1]), nan=0.0), 0.0, 1.0)
+    return predict
+
+
+# -------------------------------------------------------
+# Wahrscheinlichkeit
+# -------------------------------------------------------
+def compute_probability(ds2d, predict, interval_hours=1):
+    """predict: Funktion ds2d -> 1-h-Wahrscheinlichkeit (0..1). Rückgabe: Wahrscheinlichkeit in % für das Intervall."""
+    prob = predict(ds2d)
 
     n_high = int((prob > 0.5).sum())
     if n_high:
@@ -89,7 +130,7 @@ A_REF_KM2 = (0.25 * 111.195) ** 2 * np.cos(np.radians(45.0))   # 0,25°-Zelle be
 
 def radius_prob(prob, lat, lon, radius_km, ref_km2=A_REF_KM2):
     """Wahrscheinlichkeit für >=1 Gewitter im Umkreis radius_km (in %), konsistent zu 1-(1-p)**9.2.
-    prob: LUT-Wahrscheinlichkeit in % (Skala einer ~0,25°-Zelle)."""
+    prob: Wahrscheinlichkeit in % (Skala einer ~0,25°-Zelle)."""
     if radius_km <= 0:
         return prob
     dy = abs(float(lat[1] - lat[0])) * 111.195
@@ -219,10 +260,13 @@ def _j(x):
     return json.dumps(x, separators=(",", ":"), ensure_ascii=False)
 
 
-def write_geojson(path, window, features, run_str, title="Gewitterwahrscheinlichkeit", compact=False):
+def write_geojson(path, window, features, run_str, title="Gewitterwahrscheinlichkeit", compact=False, model=MODEL_NAME):
     """Eine normale GeoJSON-FeatureCollection. Gültigkeit steht einmal im Kopf, nie in den Polygonen.
     Standard (compact=True): alles in einer Zeile. Sonst: Kopf je Zeile, ein Feature pro Zeile."""
-    head = {"name": title, "run": run_str, "unit": "%", **window}
+    head = {"name": title, "run": run_str}
+    if model:
+        head["model"] = model
+    head.update({"unit": "%", **window})
     if compact:
         text = _j({"type": "FeatureCollection", **head, "features": features})
     else:
@@ -237,14 +281,14 @@ def write_geojson(path, window, features, run_str, title="Gewitterwahrscheinlich
         fh.write(text + "\n")
 
 
-def write_days(outdir, windows, run_str, compact=False, filename="latest.geojson"):
+def write_days(outdir, windows, run_str, compact=False, filename="latest.geojson", model=MODEL_NAME):
     """Tag n -> <outdir>/tag<n>/latest.geojson; alte, nicht mehr belegte tagN-Ordner werden geleert."""
     paths = []
     for n, (w, feats) in enumerate(windows, start=1):
         d = os.path.join(outdir, f"tag{n}")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, filename)
-        write_geojson(path, w, feats, run_str, compact=compact)
+        write_geojson(path, w, feats, run_str, compact=compact, model=model)
         paths.append(path)
     n = len(windows) + 1
     while os.path.exists(os.path.join(outdir, f"tag{n}", filename)):   # Reste älterer Läufe entfernen
@@ -274,7 +318,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pred", default="data/output")
     ap.add_argument("--out", default="gewitter", help="Ausgabeordner (-> <out>/tag1/latest.geojson, tag2, ...)")
-    ap.add_argument("--lut", default=LUT_PATH)
+    ap.add_argument("--models-dir", default=MODELS_PATH, help="Ordner mit xgb.pkl")
     ap.add_argument("--radius-km", type=float, default=40.0,
                     help="Umkreis [km]: Wahrscheinlichkeit für ≥1 Gewitter im Radius (0 = aus)")
     ap.add_argument("--mode", choices=["24h", "1h", "both"], default="24h")
@@ -292,7 +336,8 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
 
-    lut = xr.open_dataset(a.lut)
+    predict = make_predictor(a.models_dir)
+    print(f"Modell: {MODEL_NAME}")
     files = sorted(glob.glob(os.path.join(a.pred, "predictors_*.nc")))
     if not files:
         raise SystemExit(f"Keine predictors_*.nc in {a.pred}")
@@ -308,7 +353,7 @@ def main():
         lat, lon = ds["latitude"].values, ds["longitude"].values
         t = pd.to_datetime(ds["time"].values)
         t0, t1 = t[0], t[-1]
-        prob = compute_probability(ds.isel(time=0, drop=True), lut, interval_hours=interval)
+        prob = compute_probability(ds.isel(time=0, drop=True), predict, interval_hours=interval)
         print(f"{os.path.basename(f)}: {t0} → {t1}  max={prob.max():.1f}%")
         items.append((t0, t1, interval, prob))
         ds.close()
@@ -342,7 +387,10 @@ def main():
             g = [x for x in items if x[0] >= ws and x[1] <= we]
             need = int((we - ws).total_seconds() // 3600)
             hours = sum(x[2] for x in g)
-            if not g or (hours < need and not a.partial):
+            if not g:
+                print(f"  tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): keine Daten, übersprungen")
+                continue
+            if hours < need and not a.partial:
                 raise SystemExit(f"tag{n} ({ws:%d.%m. %H}Z–{we:%d.%m. %H}Z): nur {hours} von {need} h vorhanden "
                                  f"(--partial zum Erzwingen)")
             p = radius_prob(combine([x[3] for x in g], a.combine), lat, lon, a.radius_km)

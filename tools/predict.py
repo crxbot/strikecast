@@ -230,7 +230,7 @@ def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
   
     # mcpr: ECMWF cp war in m -> ICON RAIN_CON + SNOW_CON (mm) / 1000, Differenz über das Intervall
     conv_mm = np.maximum(conv1_mm - conv0_mm, 0.0)
-    mcpr = np.clip(conv_mm / 1000.0, 0.0, 0.00296)
+    mcpr = np.clip(conv_mm / 1000.0, 0.0, 0.0105)
 
     return {
         "MU_LI":   mu_li,

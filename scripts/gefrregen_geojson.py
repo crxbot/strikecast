@@ -97,14 +97,20 @@ AREA_METHOD = "Umkreis um Gitterpunkte mit gefrierendem Regen (harte Schwellen)"
 # -------------------------------------------------------
 # Modus prob: Ereigniswahrscheinlichkeit (weiche Schwellen)
 # -------------------------------------------------------
-def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width):
-    """Weiche Variante von 'Regen >= rain_min UND (T2m < temp ODER TG < temp)' -> 0..1."""
+def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None):
+    """Weiche Variante von 'Regen >= rain_min UND Boden kalt (UND Warmluft in 850 hPa)' -> 0..1."""
     w = max(float(soft_width), 1e-6)
     p_cold = expit((temp - t2m_c) / w)
     if tg_c is not None:
         p_cold = np.maximum(p_cold, expit((temp - tg_c) / w))
     p_rain = np.clip(rain / max(float(rain_min), 1e-9), 0.0, 1.0)
-    return (p_rain * p_cold).astype(np.float32)
+    p_ev = p_rain * p_cold
+
+    # Warm-Nose-Check: Schließt Schneefall aus, wenn die ganze Luftsäule in 850 hPa (< -1.5 °C) eiskalt ist
+    if t850_c is not None:
+        p_ev = p_ev * expit((t850_c - (-1.5)) / 1.0)
+
+    return p_ev.astype(np.float32)
 
 
 def time_max(items, tol_h):
@@ -451,7 +457,8 @@ def main():
         rain = ds["RAIN_MM"].isel(time=0).values.astype(np.float64)
         t2m_c = ds["T2M"].isel(time=0).values.astype(np.float64) - 273.15
         tg_c = (ds["TG"].isel(time=0).values.astype(np.float64) - 273.15) if "TG" in ds else None
-        items.append((t[0], t[-1], interval, rain, t2m_c, tg_c))
+        t850_c = (ds["T850"].isel(time=0).values.astype(np.float64) - 273.15) if "T850" in ds else None
+        items.append((t[0], t[-1], interval, rain, t2m_c, tg_c, t850_c))
         ds.close()
     items.sort(key=lambda x: x[0])
 
@@ -459,7 +466,7 @@ def main():
     # (auch über Fenstergrenzen hinweg)
     p_smooth = None
     if is_prob:
-        p_items = [(x[0], x[1], x[2], event_prob(x[3], x[4], x[5], a.temp, a.rain_min, a.soft_width))
+        p_items = [(x[0], x[1], x[2], event_prob(x[3], x[4], x[5], a.temp, a.rain_min, a.soft_width, x[6]))
                    for x in items]
         p_smooth = time_max(p_items, a.time_tol)
 
