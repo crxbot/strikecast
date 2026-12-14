@@ -94,36 +94,45 @@ jobs:
           echo "🔹 Lade Lauf ${RUNID}"
           python tools/windows.py "$RUNID"
           HMAX=$(python tools/windows.py "$RUNID" | awk '/^hmax:/{print $2}')
-          echo "hmax = $HMAX"
+          HMIN=$(python tools/windows.py "$RUNID" | awk '/^hmin:/{print $2}')
+          echo "hmin = $HMIN, hmax = $HMAX"
 
           # ---- Jobliste: "URL ZIELDATEI" ------------------------------------
           JOBS=jobs.txt; : > "$JOBS"
           step() { printf "PT%03dH00M" "$1"; }
 
-          # Zustandsfelder: Schritte 0..HMAX-1
+          # Zustandsfelder: Schritte HMIN..HMAX-1
           for P in T_2M TD_2M PS T_G; do
             mkdir -p "data/$P"
-            for ((h=0; h<HMAX; h++)); do
+            for ((h=HMIN; h<HMAX; h++)); do
               echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
             done
           done
 
-          # Akkumulierter Niederschlag: Schritte 1..HMAX
-          for P in RAIN_CON SNOW_CON RAIN_GSP SNOW_GSP VMAX_10M; do
+          # Akkumulierter Niederschlag: Schritte HMIN..HMAX (HMIN = Basis für die Differenz im ersten Intervall)
+          for P in RAIN_CON SNOW_CON RAIN_GSP SNOW_GSP; do
             mkdir -p "data/$P"
-            for ((h=1; h<=HMAX; h++)); do
+            for ((h=HMIN; h<=HMAX; h++)); do
               echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
             done
           done
 
-          # Druckflächen: Schritte 0..HMAX-1 (Level-Ordner in Pa)
+          # Böen (Maximum der letzten Stunde, nur Intervallende): Schritte HMIN+1..HMAX
+          for P in VMAX_10M; do
+            mkdir -p "data/$P"
+            for ((h=HMIN+1; h<=HMAX; h++)); do
+              echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
+            done
+          done
+
+          # Druckflächen: Schritte HMIN..HMAX-1 (Level-Ordner in Pa)
           for P in T RELHUM; do
             mkdir -p "data/$P"
             # T: 500 (LI) + 700..1000 (MU-Parcel); RELHUM zusätzlich 600 (RHmean)
             LEVS="500 700 850 925 1000"; [ "$P" = "RELHUM" ] && LEVS="500 600 700 850 925 1000"
             for LEV in $LEVS; do
               PA=$((LEV * 100))
-              for ((h=0; h<HMAX; h++)); do
+              for ((h=HMIN; h<HMAX; h++)); do
                 echo "$BASE/$P/lvt1/100/lv1/$PA/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h)_L${LEV}.grib2" >> "$JOBS"
               done
             done

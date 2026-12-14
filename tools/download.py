@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin
 
 import requests
-from windows import hmax_for
+from windows import hmax_for, hmin_for
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -194,16 +194,19 @@ def pl_urls(run, key, lev, wanted):
     return out
 
 
-def build_jobs(run, hmax):
-    state_steps = list(range(0, hmax))               # Zustand am Intervallanfang (stündlich)
-    prec_steps = list(range(1, hmax + 1))            # akkumulierter Niederschlag am Intervallende
+def build_jobs(run, hmax, hmin=0):
+    state_steps = list(range(hmin, hmax))            # Zustand am Intervallanfang (stündlich)
+    acc_steps = list(range(hmin, hmax + 1))          # akkumulierter Niederschlag: hmin dient als Basis für die Differenz
+    gust_steps = list(range(hmin + 1, hmax + 1))     # VMAX_10M: nur Intervallende
     jobs = []
     for key in ("t2m", "td2m", "ps", "cape", "cin", "tg"):
         for h in state_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
-    for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp", "vmax10"):
-        for h in prec_steps:
+    for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp"):
+        for h in acc_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
+    for h in gust_steps:
+        jobs.append((field_url(run, "vmax10", h), local_path(DATA, run, "vmax10", h)))
 
 
     wanted = set(state_steps)
@@ -248,8 +251,12 @@ def main():
             a.hmax = hmax_for(run)
         except ValueError as e:
             sys.exit(f"{e} – bitte --hmax angeben")
-    print(f"Lauf: {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h (stündlich)")
-    jobs = build_jobs(run, a.hmax)
+    try:
+        hmin = hmin_for(run)
+    except ValueError:
+        hmin = 0
+    print(f"Lauf: {run:%Y-%m-%d %H} UTC, Schritte {hmin}..{a.hmax} h (stündlich)")
+    jobs = build_jobs(run, a.hmax, hmin)
     print(f"{len(jobs)} Dateien")
 
     if a.probe:

@@ -32,7 +32,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.spatial import cKDTree
 
 import download as sc
-from windows import hmax_for
+from windows import hmax_for, hmin_for
 
 def read_opt(run, key, h):
     try:
@@ -269,6 +269,7 @@ def main():
     ap.add_argument("--data", default="data")
     ap.add_argument("--out", default=os.path.join("data", "output"))
     ap.add_argument("--hmax", type=int, default=None, help="Standard: je Lauf aus tools/windows.py")
+    ap.add_argument("--hmin", type=int, default=None, help="Standard: je Lauf aus tools/windows.py (START_OFFSET_H)")
     ap.add_argument("--clean", action="store_true", help="alte predictors_*.nc im Ausgabeordner vorher löschen")
     a = ap.parse_args()
     DATA = Path(a.data)
@@ -285,11 +286,13 @@ def main():
     run = run.replace(tzinfo=_dt.timezone.utc)
     if a.hmax is None:
         a.hmax = hmax_for(run)
-    print(f"=== Strikecast ICON-EU: Lauf {run:%Y-%m-%d %H} UTC, Schritte 0..{a.hmax} h ===")
+    if a.hmin is None:
+        a.hmin = hmin_for(run)
+    print(f"=== Strikecast ICON-EU: Lauf {run:%Y-%m-%d %H} UTC, Schritte {a.hmin}..{a.hmax} h ===")
 
     fr_land = read_static("FR_LAND")
 
-    for prev in range(0, a.hmax):
+    for prev in range(a.hmin, a.hmax):
         step = prev + 1
         print(f"Schritt {prev}h → {step}h")
         try:
