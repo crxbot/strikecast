@@ -5,8 +5,8 @@ predict_strikecast_icon.py  –  Strikecast-Prädiktoren aus ICON-EU (statt ECMW
 Erzeugt dieselben predictors_<datum>_<run>Z_stepAAA-BBB.nc wie predict_strikecast.py,
 so dass bin_strikecast_gewitter.py unverändert weiterläuft.
 
-Berechnet werden nur die Größen, die die LUT braucht:
-  MU_MIXR, lsm, mcpr, RHmean (500-850 hPa), MU_LI   (+ CIN, z_sfc, MU_CAPE für den Debug-Block / Info)
+Berechnet werden nur die Größen, die das Modell und die GeoJSON-Skripte brauchen:
+  MU_MIXR, lsm, mcpr, RHmean (500-850 hPa), MU_LI
 
   MU_MIXR / MU_LI: Most-Unstable-Parcel wie im AR-CHaMo-Original, d.h. Maximum von theta-e über
                    die Druckflächen 700..1000 hPa (Flächen in den untersten 50 hPa bzw. unter dem Boden
@@ -238,8 +238,6 @@ def compute_predictors(t2m, td2m, ps, conv0_mm, conv1_mm, fr_land, t_pl, rh_pl):
         "lsm":     np.clip(fr_land, 0.0, 1.0),
         "RHmean":  rh_mean,
         "mcpr":    mcpr,
-        # nur Info / Debug-Block im Bin-Skript:
-        "PREC_MM": conv_mm,                 # jetzt konvektiver Niederschlag (RAIN_CON+SNOW_CON) im Intervall
         "T2M":     t2m,
         "T850":    t_pl[850],
     }
@@ -328,7 +326,6 @@ def main():
             print(f"  ⚠️  Schnee fehlt: {e}")
 
         pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl)
-        pred["TD2M"] = td2m
         if rain is not None:
             pred["RAIN_MM"] = rain
         if snow is not None:

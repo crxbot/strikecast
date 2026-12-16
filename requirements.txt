@@ -8,6 +8,6 @@ shapely==2.2.0
 cfgrib==0.9.15.1
 eccodes==2.50.1
 netCDF4==1.7.5.1.post1
-httpx[http2]==0.28.1
+
 xgboost==3.1.1
 scikit-learn==1.7.0

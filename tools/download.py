@@ -6,9 +6,9 @@ Enthält auch alle gemeinsamen Helfer (URLs, Pfade, Download); predict_strikecas
 importiert sie von hier (import strikecast_download as sc). spc_common.py wird nicht mehr gebraucht.
 
 Ablage:
-  data/<PARAMETER>/<Lauf YYYYMMDDHH>_PTxxxH00M.grib2            2D-Felder (T_2M, TD_2M, PS, CAPE_ML, CIN_ML, RAIN_CON, SNOW_CON, ...)
+  data/<PARAMETER>/<Lauf YYYYMMDDHH>_PTxxxH00M.grib2            2D-Felder (T_2M, TD_2M, PS, T_G, RAIN_CON, SNOW_CON, ...)
   data/<PARAMETER>/<Lauf YYYYMMDDHH>_PTxxxH00M_<tag>.grib2      Druckflächen (T, RELHUM auf 500/600/700/850/925/1000 hPa)
-  data/grid/<NAME>.grib2                                        CLAT, CLON, FR_LAND, HSURF (statisch)
+  data/grid/<NAME>.grib2                                        CLAT, CLON, FR_LAND (statisch)
 
 Schritte: stündlich 0, 1, 2, ... hmax (Standard 78 h; ICON-EU ist bis 78 h stündlich;
 nur Läufe 00/06/12/18 reichen so weit, 03/09/15/21 nur 30 h)
@@ -41,11 +41,10 @@ SESSION.mount("https://", HTTPAdapter(max_retries=Retry(
     total=4, backoff_factor=1.0, status_forcelist=(429, 500, 502, 503, 504))))
 
 FIELDS = {
-    "cape": "CAPE_ML", "cin": "CIN_ML",
     "t2m": "T_2M", "td2m": "TD_2M", "ps": "PS",
     "t_pl": "T", "rh_pl": "RELHUM",
-    "fr_land": "FR_LAND", "hsurf": "HSURF", "clat": "CLAT", "clon": "CLON",
-    "tg": "T_G", "clct": "CLCT", "u10": "U_10M", "v10": "V_10M",
+    "fr_land": "FR_LAND", "clat": "CLAT", "clon": "CLON",
+    "tg": "T_G",
     "rain_gsp": "RAIN_GSP", "rain_con": "RAIN_CON", "snow_con": "SNOW_CON",
     "snow_gsp": "SNOW_GSP",
 }
@@ -53,7 +52,7 @@ FIELDS = {
 PL_LEVELS = (500, 600, 700, 850, 925, 1000)   # 500: LI, 600/700: RHmean, 700..1000: Suche nach max. theta-e (MU-Parcel)
 PL_PA = {500: 50000, 600: 60000, 700: 70000, 850: 85000, 925: 92500, 1000: 100000}    # Level-Ordner sind in Pa
 PL_KEYS = ("t_pl", "rh_pl")
-STATIC = ("clat", "clon", "fr_land", "hsurf")
+STATIC = ("clat", "clon", "fr_land")
 
 
 # --------------------------------------------------------------------------- Pfade / URLs
@@ -198,7 +197,7 @@ def build_jobs(run, hmax, hmin=0):
     state_steps = list(range(hmin, hmax))            # Zustand am Intervallanfang (stündlich)
     acc_steps = list(range(hmin, hmax + 1))          # akkumulierter Niederschlag: hmin dient als Basis für die Differenz
     jobs = []
-    for key in ("t2m", "td2m", "ps", "cape", "cin", "tg"):
+    for key in ("t2m", "td2m", "ps", "tg"):
         for h in state_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
     for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp"):

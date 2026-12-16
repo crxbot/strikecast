@@ -166,14 +166,6 @@ jobs:
           fi
           echo "✅ Download fertig: $(find data -name '*.grib2' | wc -l) Dateien"
 
-      - name: Download LUT
-        run: |
-          mkdir -p data/lut
-          curl -fL --retry 3 --retry-delay 5 \
-            -o data/lut/lightning_lut.nc \
-            "https://github.com/crxbot/strikecast/releases/download/1.0/lightning_lut.nc"
-          ls -lh data/lut/lightning_lut.nc
-
       - name: Check downloads
         run: |
           n=$(find data -type f -name "*.grib2" 2>/dev/null | wc -l)
