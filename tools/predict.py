@@ -32,6 +32,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.spatial import cKDTree
 
 import download as sc
+from ptype import freezing_rain_prob
 from windows import hmax_for, hmin_for
 
 def read_opt(run, key, h):
@@ -44,6 +45,7 @@ LEVELS = (500, 600, 700, 850, 925, 1000)     # alle geladenen Druckflächen (= s
 T_LEVELS = (500, 700, 850, 925, 1000)       # Temperatur: 500 (LI) + MU-Level; T600 wird nicht gebraucht
 RH_LEVELS = (600, 700)             # RHmean (wie bisher; Original mittelt strikt zwischen 500 und 850 -> (600, 700))
 MU_LEVELS = (700, 850, 925, 1000)            # Suchbereich für max. theta-e (MU-Parcel), 700..1000 hPa
+PROFILE_LEVELS = (400, 600, 750, 800, 825, 875, 900, 950, 975)   # optional, fürs Vertikalprofil
 RES = 0.0625
 LAT_MIN, LAT_MAX = 47.0, 55.5
 LON_MIN, LON_MAX = 5.5, 15.5
@@ -131,7 +133,7 @@ def read_static(name):
     return out
 
 
-def read_pl(run, key, h, levels=LEVELS):
+def read_pl(run, key, h, levels=LEVELS, optional=()):
     """Alle Dateien <PARAM>/<Lauf>_PTxxxH00M*.grib2 durchsuchen -> {Level_hPa: 2D-Array} für LEVELS."""
     pat = str(DATA / sc.FIELDS[key] / f"{run:%Y%m%d%H}_{sc.step_name(h)[:-6]}*.grib2")
     files = sorted(glob.glob(pat))
@@ -145,9 +147,9 @@ def read_pl(run, key, h, levels=LEVELS):
         levs = np.where(levs > 2000, levs / 100.0, levs)          # ggf. Pa -> hPa
         if "isobaricInhPa" in da.dims:
             for n, lev in enumerate(levs):
-                if int(round(lev)) in levels:
+                if int(round(lev)) in levels + optional:
                     out[int(round(lev))] = regrid(da.isel(isobaricInhPa=n))
-        elif int(round(levs[0])) in levels:
+        elif int(round(levs[0])) in levels + optional:
             out[int(round(levs[0]))] = regrid(da)
         ds.close()
     missing = [l for l in levels if l not in out]
@@ -301,7 +303,8 @@ def main():
             else:
                 conv0 = read_2d(run, "rain_con", prev) + read_2d(run, "snow_con", prev)
             conv1 = read_2d(run, "rain_con", step) + read_2d(run, "snow_con", step)
-            t_pl, rh_pl = read_pl(run, "t_pl", prev, T_LEVELS), read_pl(run, "rh_pl", prev)
+            t_pl, rh_pl = read_pl(run, "t_pl", prev, T_LEVELS, (600,) + PROFILE_LEVELS), \
+                          read_pl(run, "rh_pl", prev, LEVELS, PROFILE_LEVELS)
         except FileNotFoundError as e:
             print(f"  ⚠️  fehlt, übersprungen: {e}")
             continue
@@ -326,6 +329,7 @@ def main():
             print(f"  ⚠️  Schnee fehlt: {e}")
 
         pred = compute_predictors(t2m, td2m, ps, conv0, conv1, fr_land, t_pl, rh_pl)
+        pred["FZRA_P"] = freezing_rain_prob(t_pl, rh_pl, ps, t2m, td2m, tg)
         if rain is not None:
             pred["RAIN_MM"] = rain
         if snow is not None:

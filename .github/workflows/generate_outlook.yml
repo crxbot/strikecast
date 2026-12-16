@@ -164,6 +164,19 @@ jobs:
             head -5 failed.txt
             exit 1
           fi
+          # ---- Zusatzflächen fürs Gefrierregen-Profil (optional, Fehlschläge erlaubt) ----
+          : > optional.txt
+          for P in T RELHUM; do
+            LEVS="400 750 800 825 875 900 950 975"; [ "$P" = "T" ] && LEVS="$LEVS 600"
+            for LEV in $LEVS; do
+              for ((h=HMIN; h<HMAX; h++)); do
+                echo "$BASE/$P/lvt1/100/lv1/$((LEV * 100))/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h)_L${LEV}.grib2" >> optional.txt
+              done
+            done
+          done
+          xargs -P "$DL_PARALLEL" -L1 bash -c 'wget -q --tries=2 --timeout=60 -O "$1" "$0" || rm -f "$1"' < optional.txt
+          echo "Zusatzflächen vorhanden: $(ls data/T data/RELHUM | grep -oE '_L(400|750|800|825|875|900|950|975)' | sort | uniq -c | tr '\n' ' ')"
+
           echo "✅ Download fertig: $(find data -name '*.grib2' | wc -l) Dateien"
 
       - name: Check downloads

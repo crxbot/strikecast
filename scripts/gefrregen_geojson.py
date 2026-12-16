@@ -97,7 +97,7 @@ AREA_METHOD = "Umkreis um Gitterpunkte mit gefrierendem Regen (harte Schwellen)"
 # -------------------------------------------------------
 # Modus prob: Ereigniswahrscheinlichkeit (weiche Schwellen)
 # -------------------------------------------------------
-def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None):
+def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None, fzra_p=None, snow=None):
     """Weiche Variante von 'Regen >= rain_min UND Boden kalt (UND Warmluft in 850 hPa)' -> 0..1."""
     w = max(float(soft_width), 1e-6)
     p_cold = expit((temp - t2m_c) / w)
@@ -109,6 +109,14 @@ def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None):
     # Warm-Nose-Check: Schließt Schneefall aus, wenn die ganze Luftsäule in 850 hPa (< -1.5 °C) eiskalt ist
     if t850_c is not None:
         p_ev = p_ev * expit((t850_c - (-1.5)) / 1.0)
+
+
+    # Birk (2021): Niederschlag (Regen + Schnee-Wasser) x P(gefrierender Regen | Niederschlag).
+    # NaN (keine Niederschlagsschicht erkannt, z. B. dünne Nieselwolke) -> Heuristik oben.
+    if fzra_p is not None:
+        total = rain if snow is None else rain + snow
+        p_birk = np.clip(total / max(float(rain_min), 1e-9), 0.0, 1.0) * fzra_p
+        p_ev = np.where(np.isnan(fzra_p), p_ev, p_birk)
 
     return p_ev.astype(np.float32)
 
@@ -458,7 +466,9 @@ def main():
         t2m_c = ds["T2M"].isel(time=0).values.astype(np.float64) - 273.15
         tg_c = (ds["TG"].isel(time=0).values.astype(np.float64) - 273.15) if "TG" in ds else None
         t850_c = (ds["T850"].isel(time=0).values.astype(np.float64) - 273.15) if "T850" in ds else None
-        items.append((t[0], t[-1], interval, rain, t2m_c, tg_c, t850_c))
+        fzra_p = ds["FZRA_P"].isel(time=0).values if "FZRA_P" in ds else None
+        snow = ds["SNOW_CM"].isel(time=0).values if "SNOW_CM" in ds else None      # 1 cm = 1 mm Wasser
+        items.append((t[0], t[-1], interval, rain, t2m_c, tg_c, t850_c, fzra_p, snow))
         ds.close()
     items.sort(key=lambda x: x[0])
 
@@ -466,7 +476,7 @@ def main():
     # (auch über Fenstergrenzen hinweg)
     p_smooth = None
     if is_prob:
-        p_items = [(x[0], x[1], x[2], event_prob(x[3], x[4], x[5], a.temp, a.rain_min, a.soft_width, x[6]))
+        p_items = [(x[0], x[1], x[2], event_prob(x[3], x[4], x[5], a.temp, a.rain_min, a.soft_width, *x[6:]))
                    for x in items]
         p_smooth = time_max(p_items, a.time_tol)
 
@@ -501,7 +511,7 @@ def main():
             # Gefrierender Regen (hart): Regen bei T2m oder Oberfläche < Schwelle
             ice = np.zeros_like(items[idx[0]][3], dtype=bool)
             for i in idx:
-                rain, t2m_c, tg_c = items[i][3:]
+                rain, t2m_c, tg_c = items[i][3:6]
                 cold = t2m_c < a.temp
                 if tg_c is not None:
                     cold |= tg_c < a.temp
