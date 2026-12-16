@@ -47,7 +47,7 @@ FIELDS = {
     "fr_land": "FR_LAND", "hsurf": "HSURF", "clat": "CLAT", "clon": "CLON",
     "tg": "T_G", "clct": "CLCT", "u10": "U_10M", "v10": "V_10M",
     "rain_gsp": "RAIN_GSP", "rain_con": "RAIN_CON", "snow_con": "SNOW_CON",
-    "snow_gsp": "SNOW_GSP", "vmax10": "VMAX_10M",
+    "snow_gsp": "SNOW_GSP",
 }
 
 PL_LEVELS = (500, 600, 700, 850, 925, 1000)   # 500: LI, 600/700: RHmean, 700..1000: Suche nach max. theta-e (MU-Parcel)
@@ -197,7 +197,6 @@ def pl_urls(run, key, lev, wanted):
 def build_jobs(run, hmax, hmin=0):
     state_steps = list(range(hmin, hmax))            # Zustand am Intervallanfang (stündlich)
     acc_steps = list(range(hmin, hmax + 1))          # akkumulierter Niederschlag: hmin dient als Basis für die Differenz
-    gust_steps = list(range(hmin + 1, hmax + 1))     # VMAX_10M: nur Intervallende
     jobs = []
     for key in ("t2m", "td2m", "ps", "cape", "cin", "tg"):
         for h in state_steps:
@@ -205,9 +204,6 @@ def build_jobs(run, hmax, hmin=0):
     for key in ("rain_con", "snow_con", "rain_gsp", "snow_gsp"):
         for h in acc_steps:
             jobs.append((field_url(run, key, h), local_path(DATA, run, key, h)))
-    for h in gust_steps:
-        jobs.append((field_url(run, "vmax10", h), local_path(DATA, run, "vmax10", h)))
-
 
     wanted = set(state_steps)
     for key in PL_KEYS:

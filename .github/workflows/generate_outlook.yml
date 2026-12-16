@@ -117,14 +117,6 @@ jobs:
             done
           done
 
-          # Böen (Maximum der letzten Stunde, nur Intervallende): Schritte HMIN+1..HMAX
-          for P in VMAX_10M; do
-            mkdir -p "data/$P"
-            for ((h=HMIN+1; h<=HMAX; h++)); do
-              echo "$BASE/$P/r/$RUNTAG/s/$(step $h).grib2 data/$P/${RUNID}_$(step $h).grib2" >> "$JOBS"
-            done
-          done
-
           # Druckflächen: Schritte HMIN..HMAX-1 (Level-Ordner in Pa)
           for P in T RELHUM; do
             mkdir -p "data/$P"
@@ -200,9 +192,6 @@ jobs:
       - name: GeoJSON Schnee erzeugen
         run: python scripts/schnee_geojson.py --out schnee
 
-      - name: GeoJSON Windböen erzeugen
-        run: python scripts/windboen_geojson.py --out windboen   # -> windboen50/, windboen65/, windboen90/, windboen105/
-
       - name: Upload GeoJSON artifact
         uses: actions/upload-artifact@v7
         with:
@@ -224,14 +213,6 @@ jobs:
         with:
           name: strikecast-schnee
           path: schnee/
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Upload GeoJSON artifact (Windböen)
-        uses: actions/upload-artifact@v7
-        with:
-          name: strikecast-windboen
-          path: windboen*/
           retention-days: 1
           if-no-files-found: error
 
@@ -272,16 +253,10 @@ jobs:
           name: strikecast-schnee
           path: schnee
 
-      - name: Download artifact (Windböen)
-        uses: actions/download-artifact@v8
-        with:
-          name: strikecast-windboen
-          path: .
-
       # Jeder Lauf (00/06/12/18Z) erzeugt alle Tage neu -> kein Merge mit dem R2-Stand nötig
       - name: Metadata
         run: |
-          for TYPE in gewitter gefrregen schnee $(ls -d windboen*/ | tr -d /); do
+          for TYPE in gewitter gefrregen schnee; do
             echo "== $TYPE (Lauf ${DATE}${RUN}Z)"
             python3 tools/meta.py "$TYPE" "$RUN" "$DATE"
           done
@@ -316,15 +291,3 @@ jobs:
 
           aws s3 cp ./schnee/metadata.json "s3://$BUCKET/strikecast/schnee/metadata.json" \
             --endpoint-url "$R2_ENDPOINT"
-
-      - name: Upload Windböen to R2
-        run: |
-          # je Schwelle ein eigener Typ: windboen50, windboen65, windboen90, windboen105
-          for TYPE in $(ls -d windboen*/ | tr -d /); do
-            aws s3 sync "./$TYPE/" "s3://$BUCKET/strikecast/$TYPE/" \
-              --endpoint-url "$R2_ENDPOINT" \
-              --exclude "metadata.json" --delete
-
-            aws s3 cp "./$TYPE/metadata.json" "s3://$BUCKET/strikecast/$TYPE/metadata.json" \
-              --endpoint-url "$R2_ENDPOINT"
-          done
