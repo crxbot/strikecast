@@ -97,7 +97,7 @@ AREA_METHOD = "Umkreis um Gitterpunkte mit gefrierendem Regen (harte Schwellen)"
 # -------------------------------------------------------
 # Modus prob: Ereigniswahrscheinlichkeit (weiche Schwellen)
 # -------------------------------------------------------
-def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None, fzra_p=None, snow=None):
+def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None, fzra_p=None):
     """Weiche Variante von 'Regen >= rain_min UND Boden kalt (UND Warmluft in 850 hPa)' -> 0..1."""
     w = max(float(soft_width), 1e-6)
     p_cold = expit((temp - t2m_c) / w)
@@ -114,8 +114,7 @@ def event_prob(rain, t2m_c, tg_c, temp, rain_min, soft_width, t850_c=None, fzra_
     # Birk (2021): Niederschlag (Regen + Schnee-Wasser) x P(gefrierender Regen | Niederschlag).
     # NaN (keine Niederschlagsschicht erkannt, z. B. dünne Nieselwolke) -> Heuristik oben.
     if fzra_p is not None:
-        total = rain if snow is None else rain + snow
-        p_birk = np.clip(total / max(float(rain_min), 1e-9), 0.0, 1.0) * fzra_p
+        p_birk = np.clip(rain / max(float(rain_min), 1e-9), 0.0, 1.0) * fzra_p
         p_ev = np.where(np.isnan(fzra_p), p_ev, p_birk)
 
     return p_ev.astype(np.float32)
@@ -467,8 +466,7 @@ def main():
         tg_c = (ds["TG"].isel(time=0).values.astype(np.float64) - 273.15) if "TG" in ds else None
         t850_c = (ds["T850"].isel(time=0).values.astype(np.float64) - 273.15) if "T850" in ds else None
         fzra_p = ds["FZRA_P"].isel(time=0).values if "FZRA_P" in ds else None
-        snow = ds["SNOW_CM"].isel(time=0).values if "SNOW_CM" in ds else None      # 1 cm = 1 mm Wasser
-        items.append((t[0], t[-1], interval, rain, t2m_c, tg_c, t850_c, fzra_p, snow))
+        items.append((t[0], t[-1], interval, rain, t2m_c, tg_c, t850_c, fzra_p))
         ds.close()
     items.sort(key=lambda x: x[0])
 
