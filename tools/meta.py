@@ -76,7 +76,7 @@ def build_meta(out_dir, run, date):
         "type": folder.lower(),
         "run": run,
         "date": date,
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
         "num_days": len(days),
         "days": days,
     }
